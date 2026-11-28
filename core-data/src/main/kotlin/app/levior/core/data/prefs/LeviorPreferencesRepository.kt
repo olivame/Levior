@@ -39,6 +39,10 @@ class LeviorPreferencesRepository @Inject constructor(
             } ?: CoordinateSystem.WGS84,
             glassEffectEnabled = prefs[KEY_GLASS_ENABLED] ?: true,
             clipboardLinkAutoDetectEnabled = prefs[KEY_CLIPBOARD_AUTO_DETECT] ?: true,
+            automationApiEnabled = prefs[KEY_AUTOMATION_API_ENABLED] ?: false,
+            lastAnchorLat = prefs[KEY_LAST_ANCHOR_LAT] ?: app.levior.core.model.GeoPoint.DEFAULT_BEIJING.latitude,
+            lastAnchorLon = prefs[KEY_LAST_ANCHOR_LON] ?: app.levior.core.model.GeoPoint.DEFAULT_BEIJING.longitude,
+            lastAnchorName = prefs[KEY_LAST_ANCHOR_NAME] ?: "北京市中心",
             joystickStyle = prefs[KEY_JOYSTICK_STYLE]?.let { name ->
                 JoystickStyle.entries.firstOrNull { it.name == name }
             } ?: JoystickStyle.WHEEL,
@@ -85,6 +89,19 @@ class LeviorPreferencesRepository @Inject constructor(
 
     suspend fun setClipboardLinkAutoDetectEnabled(enabled: Boolean) {
         dataStore.edit { it[KEY_CLIPBOARD_AUTO_DETECT] = enabled }
+    }
+
+    suspend fun setAutomationApiEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_AUTOMATION_API_ENABLED] = enabled }
+    }
+
+    suspend fun setLastAnchor(point: app.levior.core.model.GeoPoint, name: String) {
+        val wgs = point.toWgs84()
+        dataStore.edit {
+            it[KEY_LAST_ANCHOR_LAT] = wgs.latitude
+            it[KEY_LAST_ANCHOR_LON] = wgs.longitude
+            it[KEY_LAST_ANCHOR_NAME] = name.trim().ifBlank { "上次落点" }
+        }
     }
 
     suspend fun setDriftEnabled(enabled: Boolean) {
@@ -156,6 +173,10 @@ class LeviorPreferencesRepository @Inject constructor(
         private val KEY_DISPLAY_SYSTEM = stringPreferencesKey("display_system")
         private val KEY_GLASS_ENABLED = booleanPreferencesKey("glass_effect_enabled")
         private val KEY_CLIPBOARD_AUTO_DETECT = booleanPreferencesKey("clipboard_link_auto_detect")
+        private val KEY_AUTOMATION_API_ENABLED = booleanPreferencesKey("automation_api_enabled")
+        private val KEY_LAST_ANCHOR_LAT = doublePreferencesKey("last_anchor_lat")
+        private val KEY_LAST_ANCHOR_LON = doublePreferencesKey("last_anchor_lon")
+        private val KEY_LAST_ANCHOR_NAME = stringPreferencesKey("last_anchor_name")
         private val KEY_JOYSTICK_STYLE = stringPreferencesKey("joystick_style")
         private val KEY_JOYSTICK_FADE_SEC = intPreferencesKey("joystick_auto_fade_sec")
         private val KEY_MAP_STYLE_PRESET = stringPreferencesKey("map_style_preset")

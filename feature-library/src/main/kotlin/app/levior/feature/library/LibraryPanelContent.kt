@@ -3,6 +3,7 @@ package app.levior.feature.library
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,11 +17,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
@@ -68,10 +72,20 @@ fun LibraryPanelContent(
     onDeletePlace: (Long) -> Unit,
     onDeleteHistory: (Long) -> Unit,
     onClearHistory: () -> Unit,
+    onImportFavoritesJson: () -> Unit = {},
+    onExportFavoritesJson: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val leviorColors = LocalLeviorColors.current
     var editingPlace by remember { mutableStateOf<SavedPlace?>(null) }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
+    val groups = remember(savedPlaces) {
+        savedPlaces.map { it.groupName.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+    }
+    val filteredPlaces = remember(savedPlaces, selectedGroup) {
+        if (selectedGroup == null || selectedGroup !in groups) savedPlaces
+        else savedPlaces.filter { it.groupName.trim() == selectedGroup }
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         // Compact equal-width segmented switcher tailored for half-screen sidebar width
@@ -126,7 +140,26 @@ fun LibraryPanelContent(
                 }
             }
 
-            if (selectedTab == LibraryTab.HISTORY && historyEntries.isNotEmpty()) {
+            if (selectedTab == LibraryTab.FAVORITES) {
+                IconButton(onClick = onImportFavoritesJson, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.FileUpload,
+                        contentDescription = "导入收藏 JSON",
+                        tint = leviorColors.secondaryText,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                if (savedPlaces.isNotEmpty()) {
+                    IconButton(onClick = onExportFavoritesJson, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = "导出收藏 JSON",
+                            tint = leviorColors.secondaryText,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            } else if (selectedTab == LibraryTab.HISTORY && historyEntries.isNotEmpty()) {
                 IconButton(onClick = onClearHistory, modifier = Modifier.size(30.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
@@ -138,9 +171,33 @@ fun LibraryPanelContent(
             }
         }
 
+        if (selectedTab == LibraryTab.FAVORITES && groups.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                GroupFilterChip(
+                    label = "全部 (${savedPlaces.size})",
+                    selected = selectedGroup == null || selectedGroup !in groups,
+                    onClick = { selectedGroup = null },
+                )
+                groups.forEach { group ->
+                    GroupFilterChip(
+                        label = group,
+                        selected = selectedGroup == group,
+                        onClick = { selectedGroup = if (selectedGroup == group) null else group },
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+
         when (selectedTab) {
             LibraryTab.FAVORITES -> {
-                if (savedPlaces.isEmpty()) {
+                if (filteredPlaces.isEmpty()) {
                     EmptyLibraryState(
                         icon = Icons.Rounded.BookmarkBorder,
                         title = "暂无收藏",
@@ -153,7 +210,7 @@ fun LibraryPanelContent(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(savedPlaces, key = { it.id }) { place ->
+                        items(filteredPlaces, key = { it.id }) { place ->
                             SavedPlaceRow(
                                 place = place,
                                 displaySystem = displaySystem,
@@ -204,6 +261,38 @@ fun LibraryPanelContent(
                 onRenamePlace(target.id, newName, newGroup)
                 editingPlace = null
             },
+        )
+    }
+}
+
+@Composable
+private fun GroupFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val leviorColors = LocalLeviorColors.current
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(
+                if (selected) leviorColors.accentSoft
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (leviorColors.isGlassHud) 0.14f else 0.85f)
+            )
+            .border(
+                width = 1.dp,
+                color = if (selected) leviorColors.accent else leviorColors.hairline,
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
+            color = if (selected) leviorColors.accent else leviorColors.secondaryText,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

@@ -9,6 +9,10 @@ import app.levior.core.model.MockConfig
 import app.levior.core.model.MockErrorReason
 import app.levior.core.model.MockSessionState
 import app.levior.core.model.MotionMode
+import app.levior.core.model.RouteInterpolator
+import app.levior.core.model.RouteLoopMode
+import app.levior.core.model.RoutePlaybackState
+import app.levior.core.model.SimulatedRoute
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,8 +22,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * In-process reactive bridge coordinating Main UI, Floating Joystick Overlay, and LeviorLocationService.
- * Uses Kotlin StateFlow instead of internal self-broadcasts to respect Android 17 background restrictions.
+ * In-process reactive bridge coordinating Main UI, Floating Joystick Overlay, Quick Settings Tile,
+ * Automation Receiver, and LeviorLocationService.
  */
 @Singleton
 class LocationEngineController @Inject constructor(
@@ -40,6 +44,9 @@ class LocationEngineController @Inject constructor(
 
     private val _joystickVisible = MutableStateFlow(false)
     val joystickVisible: StateFlow<Boolean> = _joystickVisible.asStateFlow()
+
+    private val _routePlayback = MutableStateFlow<RoutePlaybackState?>(null)
+    val routePlayback: StateFlow<RoutePlaybackState?> = _routePlayback.asStateFlow()
 
     @Volatile
     internal var pendingStartPoint: GeoPoint? = null
@@ -89,6 +96,77 @@ class LocationEngineController @Inject constructor(
         }
     }
 
+    fun startRouteSimulation(
+        route: SimulatedRoute,
+        mode: MotionMode = _motionMode.value,
+        loopMode: RouteLoopMode = RouteLoopMode.ONCE,
+        speedMultiplier: Float = 1.0f,
+    ): Boolean {
+        if (!route.isPlayable) return false
+        setMotionMode(mode)
+        val initialPlayback = RoutePlaybackState(
+            route = route,
+            distanceTraveledMeters = 0.0,
+            speedMultiplier = speedMultiplier.coerceIn(0.5f, 10f),
+            loopMode = loopMode,
+            isReversing = false,
+            isFinished = false,
+        )
+        _routePlayback.value = initialPlayback
+        val startSample = RouteInterpolator.sampleAt(route, 0.0)
+        val ok = startSimulation(startSample.point, route.name)
+        if (!ok) {
+            _routePlayback.value = null
+            return false
+        }
+        // Unpause automatically when starting a route
+        _sessionState.update { state ->
+            if (state is MockSessionState.Running) {
+                state.copy(isPaused = false, bearingDegrees = startSample.bearingDegrees)
+            } else {
+                state
+            }
+        }
+        return true
+    }
+
+    fun stopRoutePlayback() {
+        _routePlayback.value = null
+    }
+
+    fun setRouteSpeedMultiplier(multiplier: Float) {
+        val clamped = multiplier.coerceIn(0.5f, 10f)
+        _routePlayback.update { it?.copy(speedMultiplier = clamped) }
+    }
+
+    fun setRouteLoopMode(loopMode: RouteLoopMode) {
+        _routePlayback.update { state ->
+            state?.copy(loopMode = loopMode, isFinished = false)
+        }
+    }
+
+    fun seekRouteProgress(progress: Float) {
+        val playback = _routePlayback.value ?: return
+        val clampedDist = (progress.coerceIn(0f, 1f) * playback.route.totalDistanceMeters)
+        val updated = playback.copy(
+            distanceTraveledMeters = clampedDist,
+            isFinished = false,
+        )
+        _routePlayback.value = updated
+        val sample = RouteInterpolator.sampleAt(updated.route, clampedDist, updated.isReversing)
+        _sessionState.update { state ->
+            if (state is MockSessionState.Running) {
+                state.copy(
+                    anchorPoint = sample.point,
+                    currentPoint = sample.point,
+                    bearingDegrees = sample.bearingDegrees,
+                )
+            } else {
+                state
+            }
+        }
+    }
+
     fun teleport(point: GeoPoint, label: String? = null) {
         val wgs = point.toWgs84()
         pendingStartPoint = wgs
@@ -109,6 +187,7 @@ class LocationEngineController @Inject constructor(
 
     fun stopSimulation() {
         _joystickVector.value = JoystickVector.ZERO
+        _routePlayback.value = null
         _sessionState.value = MockSessionState.Idle
         runCatching {
             val intent = Intent(context, LeviorLocationService::class.java).apply {
@@ -122,6 +201,16 @@ class LocationEngineController @Inject constructor(
         _sessionState.update { state ->
             if (state is MockSessionState.Running) {
                 state.copy(isPaused = !state.isPaused, speedMps = 0f)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun setPaused(paused: Boolean) {
+        _sessionState.update { state ->
+            if (state is MockSessionState.Running) {
+                state.copy(isPaused = paused, speedMps = if (paused) 0f else state.speedMps)
             } else {
                 state
             }
@@ -155,6 +244,10 @@ class LocationEngineController @Inject constructor(
 
     internal fun publishState(state: MockSessionState) {
         _sessionState.value = state
+    }
+
+    internal fun updateRoutePlayback(playback: RoutePlaybackState?) {
+        _routePlayback.value = playback
     }
 
     internal fun updateRunningPoint(

@@ -568,6 +568,68 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsSectionHeader("开发者与自动化")
+                Spacer(modifier = Modifier.height(8.dp))
+                LeviorHairlineCard {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("ADB / Tasker 自动化接口", style = MaterialTheme.typography.titleSmall)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    "默认关闭；开启后允许通过系统 Broadcast 控制启停、切点、调速与悬浮摇杆",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = leviorColors.secondaryText,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = config.automationApiEnabled,
+                                onCheckedChange = viewModel::setAutomationApiEnabled,
+                                colors = SwitchDefaults.colors(checkedTrackColor = leviorColors.accent),
+                            )
+                        }
+                        if (config.automationApiEnabled) {
+                            val adbExample = "adb shell am broadcast -a app.levior.geo.action.START -n app.levior.geo/.LeviorAutomationReceiver --ed lat 39.90872 --ed lon 116.39748 --es name \"Tiananmen\""
+                            HorizontalDivider(color = leviorColors.hairline)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .border(1.dp, leviorColors.hairline, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                            ) {
+                                Text(
+                                    text = adbExample,
+                                    style = LeviorTypography.CoordinateMono,
+                                    color = leviorColors.secondaryText,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Levior ADB", adbExample))
+                                        scope.launch { snackbarHostState.showSnackbar("已复制 ADB 自动化示例命令") }
+                                    },
+                                ) {
+                                    Text("复制示例命令", color = leviorColors.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
                 SettingsSectionHeader("关于")
                 Spacer(modifier = Modifier.height(8.dp))
                 LeviorHairlineCard {

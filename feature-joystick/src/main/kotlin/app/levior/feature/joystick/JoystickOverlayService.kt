@@ -41,6 +41,8 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +81,7 @@ import app.levior.core.model.JoystickStyle
 import app.levior.core.model.JoystickVector
 import app.levior.core.model.MockSessionState
 import app.levior.core.model.MotionMode
+import app.levior.core.model.RouteLoopMode
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
 import javax.inject.Inject
@@ -198,10 +201,14 @@ class JoystickOverlayService : LifecycleService(), SavedStateRegistryOwner {
                         onWheelBoundsChanged = { bounds ->
                             container.wheelExclusionBounds = bounds
                         },
+                        onSliderBoundsChanged = { bounds ->
+                            container.sliderExclusionBounds = bounds
+                        },
                         onSnapToEdge = { collapsed ->
                             container.isCollapsed = collapsed
                             if (collapsed) {
                                 container.wheelExclusionBounds = Rect.Zero
+                                container.sliderExclusionBounds = Rect.Zero
                             }
                             val (w, _) = currentWindowSizePx()
                             val currentW = container.width.takeIf { it > 0 } ?: (164 * density).toInt()
@@ -276,6 +283,7 @@ class JoystickOverlayService : LifecycleService(), SavedStateRegistryOwner {
 
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         var wheelExclusionBounds: Rect = Rect.Zero
+        var sliderExclusionBounds: Rect = Rect.Zero
         var isCollapsed: Boolean = false
 
         private var downRawX = 0f
@@ -286,7 +294,14 @@ class JoystickOverlayService : LifecycleService(), SavedStateRegistryOwner {
         private var isDragging = false
 
         private fun isInsideWheelCircle(localX: Float, localY: Float): Boolean {
-            if (isCollapsed || wheelExclusionBounds.isEmpty) return false
+            if (isCollapsed) return false
+            if (!sliderExclusionBounds.isEmpty &&
+                localX in sliderExclusionBounds.left..sliderExclusionBounds.right &&
+                localY in sliderExclusionBounds.top..sliderExclusionBounds.bottom
+            ) {
+                return true
+            }
+            if (wheelExclusionBounds.isEmpty) return false
             val cx = (wheelExclusionBounds.left + wheelExclusionBounds.right) / 2f
             val cy = (wheelExclusionBounds.top + wheelExclusionBounds.bottom) / 2f
             val r = minOf(wheelExclusionBounds.width, wheelExclusionBounds.height) * 0.48f
@@ -384,12 +399,14 @@ private fun FloatingJoystickSurface(
     lastTouchAt: Long,
     onNotifyTouch: () -> Unit,
     onWheelBoundsChanged: (Rect) -> Unit,
+    onSliderBoundsChanged: (Rect) -> Unit,
     onSnapToEdge: (Boolean) -> Unit,
     onClose: () -> Unit,
 ) {
     val session by controller.sessionState.collectAsState()
     val config by controller.config.collectAsState()
     val motionMode by controller.motionMode.collectAsState()
+    val routePlayback by controller.routePlayback.collectAsState()
     val leviorColors = LocalLeviorColors.current
     val view = LocalView.current
 
@@ -595,6 +612,90 @@ private fun FloatingJoystickSurface(
                     modifier = Modifier.size(16.dp),
                 )
             }
+        }
+
+        val activeRoute = routePlayback
+        if (activeRoute != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { onSliderBoundsChanged(it.boundsInRoot()) },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${(activeRoute.progress * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = leviorColors.secondaryText,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f))
+                                .border(1.dp, leviorColors.hairline, CircleShape)
+                                .clickable {
+                                    onNotifyTouch()
+                                    val steps = listOf(0.5f, 1.0f, 2.0f, 5.0f)
+                                    val idx = steps.indexOfFirst { kotlin.math.abs(it - activeRoute.speedMultiplier) < 0.1f }
+                                    controller.setRouteSpeedMultiplier(steps[(idx + 1) % steps.size])
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            val mult = activeRoute.speedMultiplier
+                            Text(
+                                text = if (mult == mult.toInt().toFloat()) "${mult.toInt()}x" else "${mult}x",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = leviorColors.accent,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f))
+                                .border(1.dp, leviorColors.hairline, CircleShape)
+                                .clickable {
+                                    onNotifyTouch()
+                                    val modes = RouteLoopMode.entries
+                                    val next = modes[(modes.indexOf(activeRoute.loopMode) + 1) % modes.size]
+                                    controller.setRouteLoopMode(next)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = when (activeRoute.loopMode) {
+                                    RouteLoopMode.ONCE -> "单次"
+                                    RouteLoopMode.LOOP -> "循环"
+                                    RouteLoopMode.PING_PONG -> "折返"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                Slider(
+                    value = activeRoute.progress,
+                    onValueChange = {
+                        onNotifyTouch()
+                        controller.seekRouteProgress(it)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(24.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = leviorColors.accent,
+                        activeTrackColor = leviorColors.accent,
+                        inactiveTrackColor = leviorColors.secondaryText.copy(alpha = 0.25f),
+                    ),
+                )
+            }
+        } else {
+            LaunchedEffect(Unit) { onSliderBoundsChanged(Rect.Zero) }
         }
     }
 }

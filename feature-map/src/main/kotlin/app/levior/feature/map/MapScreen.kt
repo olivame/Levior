@@ -2,7 +2,10 @@ package app.levior.feature.map
 
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AltRoute
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Check
@@ -74,6 +78,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -130,6 +136,11 @@ import app.levior.core.model.GeoPoint
 import app.levior.core.model.GeocodedPlace
 import app.levior.core.model.MapStylePreset
 import app.levior.core.model.MockSessionState
+import app.levior.core.model.RouteLoopMode
+import app.levior.core.model.RoutePlaybackState
+import app.levior.core.model.RouteProfile
+import app.levior.core.model.SavedPlace
+import app.levior.core.model.SimulatedRoute
 import app.levior.core.model.PermissionHealth
 import app.levior.feature.library.LibraryPanelContent
 import kotlinx.coroutines.delay
@@ -155,6 +166,74 @@ fun MapScreen(
     val hazeState = rememberLeviorHazeState()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    var pendingExportGpxContent by remember { mutableStateOf<String?>(null) }
+    var pendingExportFavJson by remember { mutableStateOf<String?>(null) }
+
+    val importGpxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val xml = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+                val fileName = runCatching {
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull().orEmpty()
+                if (!xml.isNullOrBlank()) {
+                    viewModel.onImportGpxXml(xml, fileName)
+                }
+            }
+        }
+    }
+
+    val exportGpxLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/gpx+xml"),
+    ) { uri ->
+        val content = pendingExportGpxContent
+        pendingExportGpxContent = null
+        if (uri != null && !content.isNullOrBlank()) {
+            scope.launch {
+                val ok = runCatching {
+                    context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(content) }
+                }.isSuccess
+                snackbarHostState.showSnackbar(if (ok) "已导出 GPX 轨迹文件" else "GPX 导出失败")
+            }
+        }
+    }
+
+    val importFavoritesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val raw = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+                if (!raw.isNullOrBlank()) {
+                    viewModel.onImportFavoritesJson(raw)
+                }
+            }
+        }
+    }
+
+    val exportFavoritesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val content = pendingExportFavJson
+        pendingExportFavJson = null
+        if (uri != null && !content.isNullOrBlank()) {
+            scope.launch {
+                val ok = runCatching {
+                    context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(content) }
+                }.isSuccess
+                snackbarHostState.showSnackbar(if (ok) "已导出收藏 JSON 备份" else "收藏导出失败")
+            }
+        }
+    }
 
     val windowSizeClass = currentWindowAdaptiveInfoV2().windowSizeClass
     val isExpandedWidth = windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
@@ -258,6 +337,7 @@ fun MapScreen(
                 selectedPoint = state.selectedPoint,
                 previewPoint = state.previewPlace?.point,
                 activeMockPoint = running?.currentPoint,
+                routePoints = state.routePlayback?.route?.waypoints ?: state.plannedRoute?.waypoints ?: emptyList(),
                 isMockRunning = running != null,
                 onMapTap = {
                     focusManager.clearFocus()
@@ -382,6 +462,13 @@ fun MapScreen(
                                     onDeletePlace = viewModel::onDeletePlace,
                                     onDeleteHistory = viewModel::onDeleteHistory,
                                     onClearHistory = viewModel::onClearHistory,
+                                    onImportFavoritesJson = {
+                                        importFavoritesLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    },
+                                    onExportFavoritesJson = {
+                                        pendingExportFavJson = viewModel.buildExportFavoritesJson()
+                                        exportFavoritesLauncher.launch("levior_favorites.json")
+                                    },
                                     modifier = Modifier.weight(1f),
                                 )
                                 HorizontalDivider(color = hudColors.hairline)
@@ -414,9 +501,11 @@ fun MapScreen(
                                 glassEnabled = glassEnabled,
                                 layerPickerOpen = state.showLayerPicker,
                                 crosshairPickActive = state.isCrosshairPickMode,
+                                routeActive = state.routePlayback != null || state.plannedRoute != null,
                                 joystickActive = state.joystickVisible,
                                 onToggleLayers = viewModel::onToggleLayerPicker,
                                 onToggleCrosshair = viewModel::onToggleCrosshairPickMode,
+                                onOpenRoutePlanner = { viewModel.onShowRouteSheet(true) },
                                 onRecenter = viewModel::onRecenterClick,
                                 onInputCoordinate = { viewModel.onShowCoordinateDialog(true) },
                                 onToggleJoystick = viewModel::onToggleJoystick,
@@ -458,12 +547,35 @@ fun MapScreen(
                                         glassEnabled = glassEnabled,
                                         layerPickerOpen = state.showLayerPicker,
                                         crosshairPickActive = state.isCrosshairPickMode,
+                                        routeActive = state.routePlayback != null || state.plannedRoute != null,
                                         joystickActive = state.joystickVisible,
                                         onToggleLayers = viewModel::onToggleLayerPicker,
                                         onToggleCrosshair = viewModel::onToggleCrosshairPickMode,
+                                        onOpenRoutePlanner = { viewModel.onShowRouteSheet(true) },
                                         onRecenter = viewModel::onRecenterClick,
                                         onInputCoordinate = { viewModel.onShowCoordinateDialog(true) },
                                         onToggleJoystick = viewModel::onToggleJoystick,
+                                    )
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = state.routePlayback != null && !state.isCrosshairPickMode,
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                            ) {
+                                state.routePlayback?.let { playback ->
+                                    RoutePlaybackControlBar(
+                                        hazeState = hazeState,
+                                        glassEnabled = glassEnabled,
+                                        playback = playback,
+                                        onSeek = viewModel::onSeekRouteProgress,
+                                        onCycleSpeed = viewModel::onCycleRouteSpeedMultiplier,
+                                        onCycleLoop = viewModel::onCycleRouteLoopMode,
+                                        onStopRoute = viewModel::onStopRoutePlayback,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 10.dp),
                                     )
                                 }
                             }
@@ -691,6 +803,13 @@ fun MapScreen(
                                     onDeletePlace = viewModel::onDeletePlace,
                                     onDeleteHistory = viewModel::onDeleteHistory,
                                     onClearHistory = viewModel::onClearHistory,
+                                    onImportFavoritesJson = {
+                                        importFavoritesLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    },
+                                    onExportFavoritesJson = {
+                                        pendingExportFavJson = viewModel.buildExportFavoritesJson()
+                                        exportFavoritesLauncher.launch("levior_favorites.json")
+                                    },
                                     modifier = Modifier.weight(1f),
                                 )
                                 HorizontalDivider(color = drawerColors.hairline)
@@ -710,6 +829,39 @@ fun MapScreen(
                 }
             },
             content = mainContent,
+        )
+    }
+
+    if (state.showRouteSheet) {
+        RoutePlannerBottomSheet(
+            startName = state.selectedName,
+            startPoint = state.selectedPoint,
+            endName = state.routeEndName,
+            endPoint = state.routeEndPoint,
+            profile = state.routeProfile,
+            loopMode = state.routeLoopMode,
+            plannedRoute = state.plannedRoute ?: state.routePlayback?.route,
+            isPlanning = state.isPlanningRoute,
+            savedPlaces = state.savedPlaces,
+            displaySystem = state.config.displaySystem,
+            onDismiss = { viewModel.onShowRouteSheet(false) },
+            onUseViewportCenterAsEnd = viewModel::onSetRouteEndFromViewport,
+            onSelectSavedAsEnd = viewModel::onSetRouteEndFromSaved,
+            onSelectProfile = viewModel::onSelectRouteProfile,
+            onSelectLoopMode = viewModel::onSelectRouteLoopMode,
+            onPlanRoute = viewModel::onPlanRoute,
+            onStartRoute = viewModel::onStartRouteSimulation,
+            onClearRoute = viewModel::onStopRoutePlayback,
+            onImportGpx = {
+                importGpxLauncher.launch(arrayOf("application/gpx+xml", "application/xml", "text/xml", "*/*"))
+            },
+            onExportGpx = {
+                val exported = viewModel.buildExportRouteGpx()
+                if (exported != null) {
+                    pendingExportGpxContent = exported.second
+                    exportGpxLauncher.launch(exported.first)
+                }
+            },
         )
     }
 
@@ -1518,9 +1670,11 @@ private fun FloatingMapToolsRail(
     glassEnabled: Boolean,
     layerPickerOpen: Boolean,
     crosshairPickActive: Boolean,
+    routeActive: Boolean,
     joystickActive: Boolean,
     onToggleLayers: () -> Unit,
     onToggleCrosshair: () -> Unit,
+    onOpenRoutePlanner: () -> Unit,
     onRecenter: () -> Unit,
     onInputCoordinate: () -> Unit,
     onToggleJoystick: () -> Unit,
@@ -1542,11 +1696,354 @@ private fun FloatingMapToolsRail(
             HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
             ToolRailButton(Icons.Rounded.CenterFocusStrong, "准星精准选点", crosshairPickActive, onToggleCrosshair)
             HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
+            ToolRailButton(Icons.Rounded.AltRoute, "路线模拟与 GPX", routeActive, onOpenRoutePlanner)
+            HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
             ToolRailButton(Icons.Rounded.MyLocation, "定位到当前位置", false, onRecenter)
             HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
             ToolRailButton(Icons.Rounded.PinDrop, "输入经纬度", false, onInputCoordinate)
             HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
             ToolRailButton(Icons.Rounded.Gamepad, "悬浮摇杆", joystickActive, onToggleJoystick)
+        }
+    }
+}
+
+@Composable
+private fun RoutePlaybackControlBar(
+    hazeState: dev.chrisbanes.haze.HazeState,
+    glassEnabled: Boolean,
+    playback: RoutePlaybackState,
+    onSeek: (Float) -> Unit,
+    onCycleSpeed: () -> Unit,
+    onCycleLoop: () -> Unit,
+    onStopRoute: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val leviorColors = LocalLeviorColors.current
+    val distKm = playback.route.totalDistanceMeters / 1000.0
+    val mult = playback.speedMultiplier
+    val multLabel = if (mult == mult.toInt().toFloat()) "${mult.toInt()}x" else "${mult}x"
+
+    LeviorGlassSurface(
+        hazeState = hazeState,
+        shape = RoundedCornerShape(18.dp),
+        tier = LeviorGlassTier.CHROME,
+        glassEnabled = glassEnabled,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AltRoute,
+                    contentDescription = null,
+                    tint = leviorColors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "${playback.route.name} (${"%.1f".format(distKm)} km)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(leviorColors.accentSoft)
+                        .clickable(onClick = onCycleSpeed)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = multLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
+                        color = leviorColors.accent,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (leviorColors.isGlassHud) 0.28f else 0.85f))
+                        .clickable(onClick = onCycleLoop)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = playback.loopMode.label,
+                        style = MaterialTheme.typography.labelSmall.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                IconButton(onClick = onStopRoute, modifier = Modifier.size(24.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "结束路线巡航",
+                        tint = leviorColors.secondaryText,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Slider(
+                    value = playback.progress,
+                    onValueChange = onSeek,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = leviorColors.accent,
+                        activeTrackColor = leviorColors.accent,
+                        inactiveTrackColor = leviorColors.hairline,
+                    ),
+                )
+                Text(
+                    text = if (playback.isFinished) "已到达" else "${(playback.progress * 100).toInt()}%",
+                    style = LeviorTypography.CoordinateMono.copy(shadow = leviorColors.glassTextShadow),
+                    color = leviorColors.secondaryText,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RoutePlannerBottomSheet(
+    startName: String,
+    startPoint: GeoPoint,
+    endName: String,
+    endPoint: GeoPoint?,
+    profile: RouteProfile,
+    loopMode: RouteLoopMode,
+    plannedRoute: SimulatedRoute?,
+    isPlanning: Boolean,
+    savedPlaces: List<SavedPlace>,
+    displaySystem: CoordinateSystem,
+    onDismiss: () -> Unit,
+    onUseViewportCenterAsEnd: () -> Unit,
+    onSelectSavedAsEnd: (SavedPlace) -> Unit,
+    onSelectProfile: (RouteProfile) -> Unit,
+    onSelectLoopMode: (RouteLoopMode) -> Unit,
+    onPlanRoute: () -> Unit,
+    onStartRoute: () -> Unit,
+    onClearRoute: () -> Unit,
+    onImportGpx: () -> Unit,
+    onExportGpx: () -> Unit,
+) {
+    val leviorColors = LocalLeviorColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("路线模拟与 GPX 轨迹", style = MaterialTheme.typography.titleLarge)
+                if (plannedRoute != null) {
+                    TextButton(onClick = onClearRoute) {
+                        Text("清除路线", color = leviorColors.secondaryText)
+                    }
+                }
+            }
+
+            // Start & End summary
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                    .border(1.dp, leviorColors.hairline, RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF16A34A)),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "起点：$startName（${startPoint.toSystem(displaySystem).formatTabular(4)}）",
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFDC2626)),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (endPoint != null) "终点：$endName" else "终点：请先点下方按钮选定",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (endPoint != null) MaterialTheme.colorScheme.onSurface else leviorColors.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(leviorColors.accentSoft)
+                            .clickable(onClick = onUseViewportCenterAsEnd)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text("设为当前地图中心", style = MaterialTheme.typography.labelMedium, color = leviorColors.accent)
+                    }
+                    savedPlaces.take(8).forEach { fav ->
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(1.dp, leviorColors.hairline, CircleShape)
+                                .clickable { onSelectSavedAsEnd(fav) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = fav.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Profile selector
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RouteProfile.entries.forEach { p ->
+                    val active = p == profile
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) leviorColors.accentSoft else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                            .border(1.dp, if (active) leviorColors.accent else leviorColors.hairline, RoundedCornerShape(10.dp))
+                            .clickable { onSelectProfile(p) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(p.label, style = MaterialTheme.typography.labelMedium, color = if (active) leviorColors.accent else MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+
+            // Loop mode selector
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RouteLoopMode.entries.forEach { m ->
+                    val active = m == loopMode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) leviorColors.accentSoft else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                            .border(1.dp, if (active) leviorColors.accent else leviorColors.hairline, RoundedCornerShape(10.dp))
+                            .clickable { onSelectLoopMode(m) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(m.label, style = MaterialTheme.typography.labelMedium, color = if (active) leviorColors.accent else MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+
+            if (plannedRoute != null) {
+                val km = plannedRoute.totalDistanceMeters / 1000.0
+                Text(
+                    text = "已就绪：${plannedRoute.source} · ${plannedRoute.waypoints.size} 航点 · ${"%.2f".format(km)} km",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = leviorColors.accent,
+                )
+            }
+
+            // Primary actions: Plan & Start
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .border(1.dp, leviorColors.hairline, CircleShape)
+                        .clickable(enabled = !isPlanning, onClick = onPlanRoute),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (isPlanning) "规划中..." else "规划道路路线",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                LeviorPillButton(
+                    onClick = onStartRoute,
+                    enabled = plannedRoute != null && !isPlanning,
+                    modifier = Modifier.weight(1.1f),
+                ) {
+                    Text(
+                        text = "开始沿线模拟",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = leviorColors.hairline)
+
+            // GPX import/export row
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextButton(onClick = onImportGpx, modifier = Modifier.weight(1f)) {
+                    Text("导入 GPX 轨迹", color = leviorColors.accent)
+                }
+                TextButton(
+                    onClick = onExportGpx,
+                    enabled = plannedRoute != null,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = "导出当前 GPX",
+                        color = if (plannedRoute != null) leviorColors.accent else leviorColors.secondaryText,
+                    )
+                }
+            }
         }
     }
 }

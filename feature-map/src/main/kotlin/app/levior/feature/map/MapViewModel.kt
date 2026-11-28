@@ -20,12 +20,18 @@ import app.levior.core.model.CoordinateParser
 import app.levior.core.model.CoordinateSystem
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.GeocodedPlace
+import app.levior.core.model.GpxCodec
 import app.levior.core.model.HistoryEntry
 import app.levior.core.model.MapStylePreset
 import app.levior.core.model.MockConfig
 import app.levior.core.model.MockSessionState
 import app.levior.core.model.PermissionHealth
+import app.levior.core.model.PlaceBackupCodec
+import app.levior.core.model.RouteLoopMode
+import app.levior.core.model.RoutePlaybackState
+import app.levior.core.model.RouteProfile
 import app.levior.core.model.SavedPlace
+import app.levior.core.model.SimulatedRoute
 import app.levior.feature.joystick.JoystickOverlayService
 import app.levior.feature.library.LibraryTab
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -58,6 +64,14 @@ data class MapUiState(
     val showLayerPicker: Boolean = false,
     val isCrosshairPickMode: Boolean = false,
     val showCoordinateDialog: Boolean = false,
+    val showRouteSheet: Boolean = false,
+    val isPlanningRoute: Boolean = false,
+    val plannedRoute: SimulatedRoute? = null,
+    val routeProfile: RouteProfile = RouteProfile.WALK,
+    val routeLoopMode: RouteLoopMode = RouteLoopMode.ONCE,
+    val routeEndPoint: GeoPoint? = null,
+    val routeEndName: String = "",
+    val routePlayback: RoutePlaybackState? = null,
     val showPermissionSheet: Boolean = false,
     val showSearchKeySheet: Boolean = false,
     val isValidatingKey: Boolean = false,
@@ -98,8 +112,9 @@ class MapViewModel @Inject constructor(
         preferences.configFlow,
         locationController.joystickVisible,
         preferences.recentSearchesFlow,
-    ) { session, config, joyVisible, recent ->
-        EngineSnapshot(session, config, joyVisible, recent)
+        locationController.routePlayback,
+    ) { session, config, joyVisible, recent, routePlay ->
+        EngineSnapshot(session, config, joyVisible, recent, routePlay)
     }
 
     private val libraryFlow = combine(
@@ -120,6 +135,7 @@ class MapViewModel @Inject constructor(
             config = engine.config,
             joystickVisible = engine.joystickVisible,
             recentSearches = engine.recentSearches,
+            routePlayback = engine.routePlayback,
             savedPlaces = saved,
             historyEntries = history,
             permissionHealth = health,
@@ -419,6 +435,7 @@ class MapViewModel @Inject constructor(
         val started = locationController.startSimulation(state.selectedPoint, state.selectedName)
         if (started) {
             viewModelScope.launch {
+                preferences.setLastAnchor(state.selectedPoint, state.selectedName)
                 placeRepository.recordHistory(
                     name = state.selectedName,
                     address = state.selectedAddress,
@@ -497,6 +514,189 @@ class MapViewModel @Inject constructor(
     fun onShowCoordinateDialog(show: Boolean) {
         localState.update { it.copy(showCoordinateDialog = show, showLayerPicker = false) }
     }
+
+    fun onShowRouteSheet(show: Boolean) {
+        localState.update {
+            it.copy(
+                showRouteSheet = show,
+                showLayerPicker = false,
+                isSearchPanelOpen = false,
+            )
+        }
+    }
+
+    fun onSetRouteEndFromViewport() {
+        val center = localState.value.viewportCenter.toWgs84()
+        localState.update {
+            it.copy(
+                routeEndPoint = center,
+                routeEndName = "当前视野中心 (${center.formatTabular(4)})",
+                plannedRoute = null,
+            )
+        }
+    }
+
+    fun onSetRouteEndFromSaved(place: SavedPlace) {
+        localState.update {
+            it.copy(
+                routeEndPoint = place.point.toWgs84(),
+                routeEndName = place.name,
+                plannedRoute = null,
+            )
+        }
+    }
+
+    fun onSelectRouteProfile(profile: RouteProfile) {
+        localState.update { it.copy(routeProfile = profile) }
+    }
+
+    fun onSelectRouteLoopMode(mode: RouteLoopMode) {
+        localState.update { it.copy(routeLoopMode = mode) }
+        if (locationController.routePlayback.value != null) {
+            locationController.setRouteLoopMode(mode)
+        }
+    }
+
+    fun onPlanRoute() {
+        val state = uiState.value
+        val end = state.routeEndPoint
+        if (end == null) {
+            localState.update { it.copy(snackbarMessage = "请先选择终点（可用当前视野中心或收藏点）") }
+            return
+        }
+        viewModelScope.launch {
+            localState.update { it.copy(isPlanningRoute = true) }
+            val auth = SearchAuthConfig(
+                amapWebKey = state.config.amapWebKey,
+                tiandituToken = state.config.tiandituToken,
+            )
+            val routeName = "${state.selectedName} → ${state.routeEndName.substringBefore(" (")}"
+            val result = geocodingService.planRoute(
+                start = state.selectedPoint,
+                end = end,
+                profile = state.routeProfile,
+                auth = auth,
+                routeName = routeName,
+            )
+            val planned = result.getOrNull()
+            if (planned != null && planned.isPlayable) {
+                localState.update {
+                    it.copy(
+                        isPlanningRoute = false,
+                        plannedRoute = planned,
+                        snackbarMessage = "${planned.source} · ${formatDistanceText(planned.totalDistanceMeters)}",
+                    )
+                }
+            } else {
+                localState.update {
+                    it.copy(
+                        isPlanningRoute = false,
+                        snackbarMessage = "路线规划失败，请确认起终点不同",
+                    )
+                }
+            }
+        }
+    }
+
+    fun onStartRouteSimulation() {
+        val state = uiState.value
+        val route = state.plannedRoute ?: state.routePlayback?.route
+        if (route == null || !route.isPlayable) {
+            localState.update { it.copy(snackbarMessage = "请先规划路线或导入 GPX 轨迹") }
+            return
+        }
+        val health = permissionChecker.inspect()
+        permissionHealth.value = health
+        if (!health.canStartMockLocation) {
+            localState.update { it.copy(showRouteSheet = false, showPermissionSheet = true) }
+            return
+        }
+        val started = locationController.startRouteSimulation(
+            route = route,
+            mode = state.routeProfile.defaultMode,
+            loopMode = state.routeLoopMode,
+            speedMultiplier = 1.0f,
+        )
+        if (started) {
+            val startPt = route.waypoints.first().toWgs84()
+            localState.update { it.copy(showRouteSheet = false, selectedPoint = startPt, selectedName = route.name) }
+            flyCameraTo(startPt, zoom = 15.0)
+            viewModelScope.launch {
+                preferences.setLastAnchor(startPt, route.name)
+            }
+        } else {
+            localState.update { it.copy(showRouteSheet = false, showPermissionSheet = true) }
+        }
+    }
+
+    fun onStopRoutePlayback() {
+        locationController.stopRoutePlayback()
+        localState.update { it.copy(plannedRoute = null) }
+    }
+
+    fun onCycleRouteSpeedMultiplier() {
+        val current = locationController.routePlayback.value?.speedMultiplier ?: return
+        val steps = listOf(0.5f, 1.0f, 2.0f, 5.0f)
+        val idx = steps.indexOfFirst { kotlin.math.abs(it - current) < 0.1f }
+        val next = steps[(idx + 1) % steps.size]
+        locationController.setRouteSpeedMultiplier(next)
+    }
+
+    fun onCycleRouteLoopMode() {
+        val current = locationController.routePlayback.value?.loopMode ?: localState.value.routeLoopMode
+        val modes = RouteLoopMode.entries
+        val next = modes[(modes.indexOf(current) + 1) % modes.size]
+        onSelectRouteLoopMode(next)
+    }
+
+    fun onSeekRouteProgress(progress: Float) {
+        locationController.seekRouteProgress(progress)
+    }
+
+    fun onImportGpxXml(xml: String, fallbackName: String) {
+        val parsed = GpxCodec.parse(xml, fallbackName = fallbackName.removeSuffix(".gpx").ifBlank { "GPX 轨迹" })
+        if (parsed == null || !parsed.isPlayable) {
+            localState.update { it.copy(snackbarMessage = "GPX 文件无效或航点不足 2 个") }
+            return
+        }
+        val startPt = parsed.waypoints.first()
+        localState.update {
+            it.copy(
+                plannedRoute = parsed,
+                routeEndPoint = parsed.waypoints.last(),
+                routeEndName = parsed.name,
+                selectedPoint = startPt,
+                selectedName = parsed.name,
+                snackbarMessage = "已导入 GPX「${parsed.name}」（${parsed.waypoints.size} 点 · ${formatDistanceText(parsed.totalDistanceMeters)}）",
+            )
+        }
+        flyCameraTo(startPt, zoom = 14.5)
+    }
+
+    fun buildExportRouteGpx(): Pair<String, String>? {
+        val route = uiState.value.routePlayback?.route ?: uiState.value.plannedRoute ?: return null
+        val safeFile = route.name.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(32).ifBlank { "levior_route" }
+        return "$safeFile.gpx" to GpxCodec.encode(route)
+    }
+
+    fun buildExportFavoritesJson(): String = PlaceBackupCodec.encode(uiState.value.savedPlaces)
+
+    fun onImportFavoritesJson(rawJson: String) = viewModelScope.launch {
+        val decoded = PlaceBackupCodec.decode(rawJson).getOrNull()
+        if (decoded == null) {
+            localState.update { it.copy(snackbarMessage = "收藏备份 JSON 格式无效") }
+            return@launch
+        }
+        val count = placeRepository.importSavedPlaces(decoded)
+        localState.update {
+            it.copy(
+                snackbarMessage = if (count > 0) "已导入 $count 条收藏点位" else "无新增点位（重复项已自动跳过）",
+            )
+        }
+    }
+
+    private fun formatDistanceText(meters: Double): String =
+        if (meters < 1000.0) "${meters.toInt()} m" else "${"%.2f".format(meters / 1000.0)} km"
 
     fun onShowPermissionSheet(show: Boolean) {
         localState.update { it.copy(showPermissionSheet = show) }
@@ -632,6 +832,9 @@ class MapViewModel @Inject constructor(
         if (locationController.sessionState.value is MockSessionState.Running) {
             locationController.teleport(wgs, name)
         }
+        viewModelScope.launch {
+            preferences.setLastAnchor(wgs, name)
+        }
     }
 
     private fun flyCameraTo(point: GeoPoint, zoom: Double) {
@@ -697,5 +900,6 @@ class MapViewModel @Inject constructor(
         val config: MockConfig,
         val joystickVisible: Boolean,
         val recentSearches: List<String>,
+        val routePlayback: RoutePlaybackState?,
     )
 }

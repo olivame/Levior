@@ -4,10 +4,12 @@ import app.levior.core.data.db.HistoryDao
 import app.levior.core.data.db.HistoryLocationEntity
 import app.levior.core.data.db.SavedPlaceDao
 import app.levior.core.data.db.SavedPlaceEntity
+import app.levior.core.model.CoordinateConverter
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.HistoryEntry
 import app.levior.core.model.SavedPlace
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -61,6 +63,34 @@ class PlaceRepository @Inject constructor(
 
     suspend fun deleteSavedPlace(id: Long) {
         savedPlaceDao.deleteById(id)
+    }
+
+    /**
+     * Imports places while skipping entries whose name & coordinates (<5m) already exist.
+     * Returns the count of newly inserted favorites.
+     */
+    suspend fun importSavedPlaces(places: List<SavedPlace>): Int {
+        if (places.isEmpty()) return 0
+        val existing = observeSavedPlaces().first()
+        var inserted = 0
+        for (item in places) {
+            val wgs = item.point.toWgs84()
+            val duplicate = existing.any { ex ->
+                ex.name.equals(item.name, ignoreCase = true) &&
+                    CoordinateConverter.distanceMeters(ex.point, wgs) < 5.0
+            }
+            if (!duplicate) {
+                savePlace(
+                    name = item.name,
+                    address = item.address,
+                    point = wgs,
+                    groupName = item.groupName,
+                    pinned = item.pinned,
+                )
+                inserted++
+            }
+        }
+        return inserted
     }
 
     suspend fun recordHistory(name: String, address: String, point: GeoPoint, retentionDays: Int = 30) {

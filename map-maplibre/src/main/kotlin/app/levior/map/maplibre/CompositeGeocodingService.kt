@@ -12,6 +12,8 @@ import app.levior.core.model.CoordinateParser
 import app.levior.core.model.CoordinateSystem
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.GeocodedPlace
+import app.levior.core.model.RouteProfile
+import app.levior.core.model.SimulatedRoute
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -59,6 +61,7 @@ class CompositeGeocodingService @Inject constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val shareLinkResolver = ShareLinkResolver()
+    private val routePlanner = RoutePlanner(client)
 
     override fun looksLikeShareText(rawText: String): Boolean =
         shareLinkResolver.looksLikeShareText(rawText)
@@ -67,6 +70,16 @@ class CompositeGeocodingService @Inject constructor(
         withContext(Dispatchers.IO) {
             shareLinkResolver.resolve(rawText, biasCenter)
         }
+
+    override suspend fun planRoute(
+        start: GeoPoint,
+        end: GeoPoint,
+        profile: RouteProfile,
+        auth: SearchAuthConfig,
+        routeName: String,
+    ): Result<SimulatedRoute> = withContext(Dispatchers.IO) {
+        runCatching { routePlanner.plan(start, end, profile, auth, routeName) }
+    }
 
     override suspend fun suggest(
         query: String,

@@ -33,8 +33,10 @@
 - **防误触选点**：
   - 点击搜索结果先飞到目标并落蓝色预览点，确认后再点「设为落点」，也可一键「返回搜索」保留原列表；
   - 地图轻点不改点，长按或开启「中心准星」模式微调后再确认落点。
-- **高透明跨应用悬浮摇杆**：支持圆形方向盘 / 八向微调两种模式，步行、跑步、骑行、驾车四档速度切换与自然微漂移；外框任意空白区域单手平滑拖拽，静置自动变淡，支持一键收边停靠。
-- **收藏与最近记录**：左侧 2/3 毛玻璃抽屉管理收藏和历史记录，支持一键跳转。
+- **路线模拟与 GPX 轨迹回放**：支持 A→B 沿真实道路自动巡航（优先高德路径规划，无 Key 时走 OSRM 路线并支持离线直线插值），支持步行 / 骑行 / 驾车速度波动、转弯自动计算朝向 `bearing`、到达停止 / 循环 / 折返三种模式、倍速（`0.5x–5x`）与进度条拖动，并支持标准 `.gpx` 轨迹文件导入导出（主界面与悬浮窗均可同步控制）。
+- **高透明跨应用悬浮摇杆**：支持圆形方向盘 / 八向微调两种模式，步行、跑步、骑行、驾车四档速度切换与自然微漂移；外框任意空白区域单手平滑拖拽，静置自动变淡，支持一键收边停靠；路线巡航期间自动展开紧凑进度与倍速条。
+- **下拉快捷磁贴 & 收藏分组备份**：支持系统下拉快捷磁贴（Quick Settings Tile）一键启停上次落点；左侧 2/3 毛玻璃抽屉支持按分组筛选收藏、一键导入/导出 JSON 备份与最近历史记录。
+- **ADB / Tasker 自动化接口（默认关闭）**：可在设置中按需开启外部 Broadcast 控制接口，方便脚本、CI 测试或 Tasker / MacroDroid 联动切点、启停和调速。
 - **Android 17（API 37）适配**：`compileSdk = 37` / `targetSdk = 37`，支持 16 KB 内存页对齐、大屏/折叠屏自适应布局、预测性返回与单色主题图标。
 
 ## 当前限制（关于 Root）
@@ -45,7 +47,29 @@
 
 1. 安装 APK，打开手机 **系统设置 → 开发者选项 → 选择模拟位置信息应用**，选中 **悬锚（Levior）**；
 2. 打开应用，按需授予位置、通知及悬浮窗权限（权限状态可在「设置」页一键自检）；
-3. 通过搜索、长按、中心准星或坐标输入确定落点，点击 **开始模拟**；需要实时移动时点击右侧栏开启 **悬浮摇杆**。
+3. 通过搜索、长按、中心准星或坐标输入确定落点，点击 **开始模拟**；需要实时移动或沿路巡航时，点击右侧栏开启 **路线模拟 / GPX** 或 **悬浮摇杆**；也可在下拉控制中心添加 **悬锚** 快捷磁贴一键启停。
+
+### ADB / Tasker 自动化接口（可选）
+
+在应用「设置 → 开发者与自动化」中开启接口后，可通过标准 Android Broadcast 控制：
+
+```bash
+# 启动并定位到指定坐标（支持 WGS84 / GCJ02 / BD09）
+adb shell am broadcast -a app.levior.geo.action.START \
+  -n app.levior.geo/.LeviorAutomationReceiver \
+  --ed lat 39.90872 --ed lon 116.39748 --es system WGS84 --es name "Tiananmen"
+
+# 运行中瞬移到新坐标
+adb shell am broadcast -a app.levior.geo.action.MOVE \
+  -n app.levior.geo/.LeviorAutomationReceiver \
+  --ed lat 39.90919 --ed lon 116.46184
+
+# 暂停 / 继续 / 停止 / 开关悬浮摇杆
+adb shell am broadcast -a app.levior.geo.action.PAUSE  -n app.levior.geo/.LeviorAutomationReceiver
+adb shell am broadcast -a app.levior.geo.action.RESUME -n app.levior.geo/.LeviorAutomationReceiver
+adb shell am broadcast -a app.levior.geo.action.STOP   -n app.levior.geo/.LeviorAutomationReceiver
+adb shell am broadcast -a app.levior.geo.action.JOYSTICK -n app.levior.geo/.LeviorAutomationReceiver --ez show true
+```
 
 ## 源码构建
 

@@ -31,7 +31,35 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
         </activity>
+
+        <service
+            android:name=".LeviorQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_stat_levior"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".LeviorAutomationReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="app.levior.geo.action.START" />
+                <action android:name="app.levior.geo.action.MOVE" />
+                <action android:name="app.levior.geo.action.PAUSE" />
+                <action android:name="app.levior.geo.action.RESUME" />
+                <action android:name="app.levior.geo.action.STOP" />
+                <action android:name="app.levior.geo.action.JOYSTICK" />
+                <action android:name="app.levior.geo.action.SET_SPEED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

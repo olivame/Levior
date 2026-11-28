@@ -60,6 +60,10 @@ class SettingsViewModel @Inject constructor(
         preferences.setClipboardLinkAutoDetectEnabled(enabled)
     }
 
+    fun setAutomationApiEnabled(enabled: Boolean) = viewModelScope.launch {
+        preferences.setAutomationApiEnabled(enabled)
+    }
+
     fun setDriftEnabled(enabled: Boolean) = viewModelScope.launch {
         preferences.setDriftEnabled(enabled)
     }

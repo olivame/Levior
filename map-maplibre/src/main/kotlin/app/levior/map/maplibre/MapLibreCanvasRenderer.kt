@@ -32,13 +32,22 @@ import org.maplibre.android.maps.MapLibreMapOptions
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory.circleColor
 import org.maplibre.android.style.layers.PropertyFactory.circleOpacity
 import org.maplibre.android.style.layers.PropertyFactory.circleRadius
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.layers.PropertyFactory.lineCap
+import org.maplibre.android.style.layers.PropertyFactory.lineColor
+import org.maplibre.android.style.layers.PropertyFactory.lineJoin
+import org.maplibre.android.style.layers.PropertyFactory.lineOpacity
+import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -60,6 +69,7 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
         selectedPoint: GeoPoint,
         previewPoint: GeoPoint?,
         activeMockPoint: GeoPoint?,
+        routePoints: List<GeoPoint>,
         isMockRunning: Boolean,
         onMapTap: () -> Unit,
         onMapLongPress: (GeoPoint) -> Unit,
@@ -150,16 +160,16 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
                 }
                 map.setStyle(builder) { style ->
                     ensureLeviorLayers(style)
-                    updateMarkerSources(style, selectedPoint, previewPoint, activeMockPoint, isMockRunning, newSystem)
+                    updateMarkerSources(style, selectedPoint, previewPoint, activeMockPoint, routePoints, isMockRunning, newSystem)
                 }
             }
         }
 
-        LaunchedEffect(mapInstance, selectedPoint, previewPoint, activeMockPoint, isMockRunning, resolvedStyle.tileSystem) {
+        LaunchedEffect(mapInstance, selectedPoint, previewPoint, activeMockPoint, routePoints, isMockRunning, resolvedStyle.tileSystem) {
             val style = mapInstance?.style ?: return@LaunchedEffect
             if (style.isFullyLoaded) {
                 ensureLeviorLayers(style)
-                updateMarkerSources(style, selectedPoint, previewPoint, activeMockPoint, isMockRunning, resolvedStyle.tileSystem)
+                updateMarkerSources(style, selectedPoint, previewPoint, activeMockPoint, routePoints, isMockRunning, resolvedStyle.tileSystem)
             }
         }
 
@@ -229,6 +239,15 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
     }
 
     private fun ensureLeviorLayers(style: Style) {
+        if (style.getSource(SRC_ROUTE) == null) {
+            style.addSource(GeoJsonSource(SRC_ROUTE))
+        }
+        if (style.getSource(SRC_ROUTE_START) == null) {
+            style.addSource(GeoJsonSource(SRC_ROUTE_START))
+        }
+        if (style.getSource(SRC_ROUTE_END) == null) {
+            style.addSource(GeoJsonSource(SRC_ROUTE_END))
+        }
         if (style.getSource(SRC_SELECTED) == null) {
             style.addSource(GeoJsonSource(SRC_SELECTED))
         }
@@ -237,6 +256,48 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
         }
         if (style.getSource(SRC_PREVIEW) == null) {
             style.addSource(GeoJsonSource(SRC_PREVIEW))
+        }
+        if (style.getLayer(LAYER_ROUTE_CASING) == null) {
+            style.addLayer(
+                LineLayer(LAYER_ROUTE_CASING, SRC_ROUTE).withProperties(
+                    lineColor(Color.WHITE),
+                    lineWidth(7.0f),
+                    lineOpacity(0.85f),
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                )
+            )
+        }
+        if (style.getLayer(LAYER_ROUTE_LINE) == null) {
+            style.addLayer(
+                LineLayer(LAYER_ROUTE_LINE, SRC_ROUTE).withProperties(
+                    lineColor(Color.parseColor("#007AFF")),
+                    lineWidth(4.2f),
+                    lineOpacity(0.95f),
+                    lineCap(Property.LINE_CAP_ROUND),
+                    lineJoin(Property.LINE_JOIN_ROUND),
+                )
+            )
+        }
+        if (style.getLayer(LAYER_ROUTE_START) == null) {
+            style.addLayer(
+                CircleLayer(LAYER_ROUTE_START, SRC_ROUTE_START).withProperties(
+                    circleRadius(6.0f),
+                    circleColor(Color.parseColor("#16A34A")),
+                    circleStrokeColor(Color.WHITE),
+                    circleStrokeWidth(2.4f),
+                )
+            )
+        }
+        if (style.getLayer(LAYER_ROUTE_END) == null) {
+            style.addLayer(
+                CircleLayer(LAYER_ROUTE_END, SRC_ROUTE_END).withProperties(
+                    circleRadius(6.0f),
+                    circleColor(Color.parseColor("#DC2626")),
+                    circleStrokeColor(Color.WHITE),
+                    circleStrokeWidth(2.4f),
+                )
+            )
         }
         if (style.getLayer(LAYER_SELECTED_RING) == null) {
             style.addLayer(
@@ -308,9 +369,28 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
         selectedPoint: GeoPoint,
         previewPoint: GeoPoint?,
         activeMockPoint: GeoPoint?,
+        routePoints: List<GeoPoint>,
         isMockRunning: Boolean,
         tileSystem: CoordinateSystem,
     ) {
+        val routeSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE)
+        val routeStartSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_START)
+        val routeEndSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_END)
+        if (routePoints.size >= 2) {
+            val projectedPoints = routePoints.map { pt ->
+                val proj = pt.toSystem(tileSystem)
+                Point.fromLngLat(proj.longitude, proj.latitude)
+            }
+            routeSource?.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(projectedPoints)))
+            routeStartSource?.setGeoJson(Feature.fromGeometry(projectedPoints.first()))
+            routeEndSource?.setGeoJson(Feature.fromGeometry(projectedPoints.last()))
+        } else {
+            val emptyFc = FeatureCollection.fromFeatures(emptyArray())
+            routeSource?.setGeoJson(emptyFc)
+            routeStartSource?.setGeoJson(emptyFc)
+            routeEndSource?.setGeoJson(emptyFc)
+        }
+
         val selProjected = selectedPoint.toSystem(tileSystem)
         style.getSourceAs<GeoJsonSource>(SRC_SELECTED)?.setGeoJson(
             Feature.fromGeometry(Point.fromLngLat(selProjected.longitude, selProjected.latitude))
@@ -338,9 +418,16 @@ class MapLibreCanvasRenderer @Inject constructor() : MapCanvasRenderer {
     }
 
     companion object {
+        private const val SRC_ROUTE = "levior-route-source"
+        private const val SRC_ROUTE_START = "levior-route-start-source"
+        private const val SRC_ROUTE_END = "levior-route-end-source"
         private const val SRC_SELECTED = "levior-selected-source"
         private const val SRC_ACTIVE = "levior-active-source"
         private const val SRC_PREVIEW = "levior-preview-source"
+        private const val LAYER_ROUTE_CASING = "levior-route-casing"
+        private const val LAYER_ROUTE_LINE = "levior-route-line"
+        private const val LAYER_ROUTE_START = "levior-route-start-dot"
+        private const val LAYER_ROUTE_END = "levior-route-end-dot"
         private const val LAYER_SELECTED_RING = "levior-selected-ring"
         private const val LAYER_SELECTED_DOT = "levior-selected-dot"
         private const val LAYER_ACTIVE_HALO = "levior-active-halo"

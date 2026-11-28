@@ -15,6 +15,8 @@ import app.levior.core.model.CoordinateConverter
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.MockErrorReason
 import app.levior.core.model.MockSessionState
+import app.levior.core.model.RouteInterpolator
+import kotlin.random.Random
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -132,22 +134,46 @@ class LeviorLocationService : LifecycleService() {
 
                 if (!state.isPaused) {
                     val vector = controller.joystickVector.value
+                    val activeRoute = controller.routePlayback.value
                     var anchor = state.anchorPoint
                     var bearing = state.bearingDegrees
                     var speed = 0f
 
-                    val emitted = if (vector.isActive) {
-                        val maxSpeed = cfg.speedFor(state.motionMode)
-                        val effectiveSpeed = maxSpeed * vector.magnitude.coerceIn(0f, 1f)
-                        val stepMeters = effectiveSpeed * (intervalMs / 1000.0)
-                        bearing = vector.angleDegrees
-                        speed = effectiveSpeed.toFloat()
-                        anchor = CoordinateConverter.stepByVector(anchor, bearing.toDouble(), stepMeters)
-                        anchor
-                    } else if (cfg.driftEnabled) {
-                        driftGenerator.applyMicroDrift(anchor, cfg.driftRadiusMeters)
-                    } else {
-                        anchor
+                    val emitted = when {
+                        vector.isActive -> {
+                            val maxSpeed = cfg.speedFor(state.motionMode)
+                            val effectiveSpeed = maxSpeed * vector.magnitude.coerceIn(0f, 1f)
+                            val stepMeters = effectiveSpeed * (intervalMs / 1000.0)
+                            bearing = vector.angleDegrees
+                            speed = effectiveSpeed.toFloat()
+                            anchor = CoordinateConverter.stepByVector(anchor, bearing.toDouble(), stepMeters)
+                            anchor
+                        }
+                        activeRoute != null && !activeRoute.isFinished -> {
+                            val baseSpeed = cfg.speedFor(state.motionMode) * activeRoute.speedMultiplier
+                            val jitterFactor = 1.0 + Random.nextDouble(-0.06, 0.06)
+                            val effectiveSpeed = (baseSpeed * jitterFactor).coerceAtLeast(0.2)
+                            val stepMeters = effectiveSpeed * (intervalMs / 1000.0)
+                            val advanced = RouteInterpolator.advance(activeRoute, stepMeters)
+                            val sample = RouteInterpolator.sampleAt(
+                                route = advanced.route,
+                                distanceMeters = advanced.distanceTraveledMeters,
+                                reversing = advanced.isReversing,
+                            )
+                            controller.updateRoutePlayback(advanced)
+                            anchor = sample.point
+                            bearing = sample.bearingDegrees
+                            speed = if (advanced.isFinished) 0f else effectiveSpeed.toFloat()
+                            if (cfg.driftEnabled && !advanced.isFinished) {
+                                driftGenerator.applyMicroDrift(anchor, (cfg.driftRadiusMeters * 0.45).coerceAtMost(1.8))
+                            } else {
+                                anchor
+                            }
+                        }
+                        cfg.driftEnabled -> {
+                            driftGenerator.applyMicroDrift(anchor, cfg.driftRadiusMeters)
+                        }
+                        else -> anchor
                     }
 
                     val pushResult = injector.pushLocation(
