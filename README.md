@@ -86,6 +86,10 @@ Levior/
 └── feature-settings/      # 权限体检、底图/搜索 Key 配置、摇杆与精度偏好设置
 ```
 
+## 社区交流
+
+- 欢迎在 [LINUX DO (https://linux.do)](https://linux.do) 社区交流使用体验与反馈建议。
+
 ## 开源许可、贡献与商标
 
 - **开源协议**：本项目源代码依据 **[GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](./LICENSE)** 开源。
