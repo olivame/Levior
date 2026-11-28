@@ -58,6 +58,15 @@ class CompositeGeocodingService @Inject constructor(
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val shareLinkResolver = ShareLinkResolver()
+
+    override fun looksLikeShareText(rawText: String): Boolean =
+        shareLinkResolver.looksLikeShareText(rawText)
+
+    override suspend fun resolveShareText(rawText: String, biasCenter: GeoPoint?): GeocodedPlace? =
+        withContext(Dispatchers.IO) {
+            shareLinkResolver.resolve(rawText, biasCenter)
+        }
 
     override suspend fun suggest(
         query: String,
@@ -69,6 +78,12 @@ class CompositeGeocodingService @Inject constructor(
 
         parseLocalCoordinate(trimmed, biasCenter)?.let {
             return@withContext Result.success(listOf(it))
+        }
+
+        if (shareLinkResolver.looksLikeShareText(trimmed)) {
+            shareLinkResolver.resolve(trimmed, biasCenter)?.let {
+                return@withContext Result.success(listOf(it))
+            }
         }
 
         if (auth.amapWebKey.isNotBlank()) {
@@ -102,6 +117,12 @@ class CompositeGeocodingService @Inject constructor(
 
         parseLocalCoordinate(trimmed, biasCenter)?.let {
             return@withContext Result.success(listOf(it))
+        }
+
+        if (shareLinkResolver.looksLikeShareText(trimmed)) {
+            shareLinkResolver.resolve(trimmed, biasCenter)?.let {
+                return@withContext Result.success(listOf(it))
+            }
         }
 
         if (auth.amapWebKey.isNotBlank()) {

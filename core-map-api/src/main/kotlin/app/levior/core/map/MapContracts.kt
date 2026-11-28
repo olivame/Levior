@@ -70,4 +70,10 @@ interface GeocodingService {
     ): Result<GeocodedPlace?>
 
     suspend fun validateAmapWebKey(apiKey: String): KeyValidationResult
+
+    /** Fast local check (0ms, no network) to decide if clipboard text may contain a shared map link or coordinate. */
+    fun looksLikeShareText(rawText: String): Boolean = false
+
+    /** Resolves shared map text / short links (AMap, Baidu, Tencent, Google, Apple, geo:, coords) into a canonical WGS-84 place. */
+    suspend fun resolveShareText(rawText: String, biasCenter: GeoPoint? = null): GeocodedPlace? = null
 }

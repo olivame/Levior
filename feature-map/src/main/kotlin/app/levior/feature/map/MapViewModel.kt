@@ -50,6 +50,7 @@ data class MapUiState(
     val searchQuery: String = "",
     val searchResults: List<GeocodedPlace> = emptyList(),
     val previewPlace: GeocodedPlace? = null,
+    val clipboardDetectedPlace: GeocodedPlace? = null,
     val recentSearches: List<String> = emptyList(),
     val isSearchPanelOpen: Boolean = false,
     val isSearching: Boolean = false,
@@ -87,6 +88,8 @@ class MapViewModel @Inject constructor(
     private val permissionHealth = MutableStateFlow(permissionChecker.inspect())
     private var searchJob: Job? = null
     private var reverseJob: Job? = null
+    private var clipboardJob: Job? = null
+    private var lastCheckedClipboardText: String? = null
     private var cameraRequestCounter = 1L
     private var showedLongPressTip = false
 
@@ -332,6 +335,33 @@ class MapViewModel @Inject constructor(
                 isSearchPanelOpen = false,
             )
         }
+    }
+
+    fun onClipboardTextObserved(rawText: String) {
+        if (!uiState.value.config.clipboardLinkAutoDetectEnabled) return
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty() || trimmed == lastCheckedClipboardText) return
+        lastCheckedClipboardText = trimmed
+
+        if (!geocodingService.looksLikeShareText(trimmed)) return
+
+        clipboardJob?.cancel()
+        clipboardJob = viewModelScope.launch {
+            val resolved = geocodingService.resolveShareText(trimmed, uiState.value.viewportCenter)
+            if (resolved != null) {
+                localState.update { it.copy(clipboardDetectedPlace = resolved) }
+            }
+        }
+    }
+
+    fun onPreviewClipboardPlace() {
+        val place = localState.value.clipboardDetectedPlace ?: return
+        localState.update { it.copy(clipboardDetectedPlace = null) }
+        onPreviewGeocodedPlace(place)
+    }
+
+    fun onDismissClipboardBanner() {
+        localState.update { it.copy(clipboardDetectedPlace = null) }
     }
 
     fun onConfirmPreviewPlace() {

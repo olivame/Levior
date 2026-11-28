@@ -38,6 +38,7 @@ class LeviorPreferencesRepository @Inject constructor(
                 CoordinateSystem.entries.firstOrNull { it.name == name }
             } ?: CoordinateSystem.WGS84,
             glassEffectEnabled = prefs[KEY_GLASS_ENABLED] ?: true,
+            clipboardLinkAutoDetectEnabled = prefs[KEY_CLIPBOARD_AUTO_DETECT] ?: true,
             joystickStyle = prefs[KEY_JOYSTICK_STYLE]?.let { name ->
                 JoystickStyle.entries.firstOrNull { it.name == name }
             } ?: JoystickStyle.WHEEL,
@@ -80,6 +81,10 @@ class LeviorPreferencesRepository @Inject constructor(
 
     suspend fun setGlassEffectEnabled(enabled: Boolean) {
         dataStore.edit { it[KEY_GLASS_ENABLED] = enabled }
+    }
+
+    suspend fun setClipboardLinkAutoDetectEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_CLIPBOARD_AUTO_DETECT] = enabled }
     }
 
     suspend fun setDriftEnabled(enabled: Boolean) {
@@ -150,6 +155,7 @@ class LeviorPreferencesRepository @Inject constructor(
         private val KEY_DRIVE_SPEED = doublePreferencesKey("drive_speed_mps")
         private val KEY_DISPLAY_SYSTEM = stringPreferencesKey("display_system")
         private val KEY_GLASS_ENABLED = booleanPreferencesKey("glass_effect_enabled")
+        private val KEY_CLIPBOARD_AUTO_DETECT = booleanPreferencesKey("clipboard_link_auto_detect")
         private val KEY_JOYSTICK_STYLE = stringPreferencesKey("joystick_style")
         private val KEY_JOYSTICK_FADE_SEC = intPreferencesKey("joystick_auto_fade_sec")
         private val KEY_MAP_STYLE_PRESET = stringPreferencesKey("map_style_preset")

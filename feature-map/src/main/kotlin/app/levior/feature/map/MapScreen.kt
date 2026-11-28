@@ -1,5 +1,6 @@
 package app.levior.feature.map
 
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MyLocation
@@ -83,9 +85,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -175,10 +179,33 @@ fun MapScreen(
         }
     }
 
+    val clipboardAutoDetectEnabled by rememberUpdatedState(state.config.clipboardLinkAutoDetectEnabled)
+    var lastObservedClipTimestamp by remember { mutableLongStateOf(-1L) }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshPermissions()
+                if (clipboardAutoDetectEnabled) {
+                    scope.launch {
+                        // Android 10+ requires focused window before primaryClip is readable
+                        kotlinx.coroutines.delay(350)
+                        val cm = context.getSystemService(ClipboardManager::class.java) ?: return@launch
+                        val desc = cm.primaryClipDescription ?: return@launch
+                        if (!desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) &&
+                            !desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                        ) {
+                            return@launch
+                        }
+                        val clipTs = desc.timestamp
+                        if (clipTs > 0L && clipTs == lastObservedClipTimestamp) return@launch
+                        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        if (clipTs > 0L) lastObservedClipTimestamp = clipTs
+                        if (text.isNotBlank()) {
+                            viewModel.onClipboardTextObserved(text)
+                        }
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -305,6 +332,23 @@ fun MapScreen(
                                         },
                                         modifier = Modifier.heightIn(max = 300.dp),
                                     )
+                                }
+                                AnimatedVisibility(
+                                    visible = state.clipboardDetectedPlace != null && !state.isSearchPanelOpen,
+                                    enter = fadeIn(),
+                                    exit = fadeOut(),
+                                ) {
+                                    state.clipboardDetectedPlace?.let { detected ->
+                                        ClipboardShareBannerContent(
+                                            place = detected,
+                                            displaySystem = state.config.displaySystem,
+                                            onPreview = viewModel::onPreviewClipboardPlace,
+                                            onDismiss = viewModel::onDismissClipboardBanner,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
                                 }
                                 HorizontalDivider(color = hudColors.hairline)
                                 state.previewPlace?.let { preview ->
@@ -508,6 +552,32 @@ fun MapScreen(
                                     },
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                                 )
+                            }
+
+                            AnimatedVisibility(
+                                visible = state.clipboardDetectedPlace != null && !state.isSearchPanelOpen,
+                                enter = fadeIn(),
+                                exit = fadeOut(),
+                            ) {
+                                state.clipboardDetectedPlace?.let { detected ->
+                                    LeviorGlassSurface(
+                                        hazeState = hazeState,
+                                        shape = RoundedCornerShape(18.dp),
+                                        tier = LeviorGlassTier.CHROME,
+                                        glassEnabled = glassEnabled,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp),
+                                    ) {
+                                        ClipboardShareBannerContent(
+                                            place = detected,
+                                            displaySystem = state.config.displaySystem,
+                                            onPreview = viewModel::onPreviewClipboardPlace,
+                                            onDismiss = viewModel::onDismissClipboardBanner,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
                             }
 
                             AnimatedVisibility(
@@ -1477,6 +1547,74 @@ private fun FloatingMapToolsRail(
             ToolRailButton(Icons.Rounded.PinDrop, "输入经纬度", false, onInputCoordinate)
             HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.width(22.dp))
             ToolRailButton(Icons.Rounded.Gamepad, "悬浮摇杆", joystickActive, onToggleJoystick)
+        }
+    }
+}
+
+@Composable
+private fun ClipboardShareBannerContent(
+    place: GeocodedPlace,
+    displaySystem: CoordinateSystem,
+    onPreview: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val leviorColors = LocalLeviorColors.current
+    val shown = place.point.toSystem(displaySystem)
+    Row(
+        modifier = modifier
+            .clickable(onClick = onPreview)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Link,
+            contentDescription = null,
+            tint = leviorColors.accent,
+            modifier = Modifier.size(18.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "剪贴板位置 · ${place.name}",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${place.source.ifBlank { "分享链接" }} · ${shown.formatTabular(4)}",
+                style = LeviorTypography.CoordinateMono.copy(shadow = leviorColors.glassTextShadow),
+                color = leviorColors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(leviorColors.ctaContainer)
+                .clickable(onClick = onPreview)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = "预览",
+                style = MaterialTheme.typography.labelMedium.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
+                color = leviorColors.ctaContent,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier.size(28.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "忽略剪贴板位置",
+                tint = leviorColors.secondaryText,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

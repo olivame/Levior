@@ -440,6 +440,30 @@ fun SettingsScreen(
 
                         HorizontalDivider(color = leviorColors.hairline)
 
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("剪贴板地图短链自动识别", style = MaterialTheme.typography.titleSmall)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    "切回应用时自动解析高德、百度、腾讯等分享链接并提示预览",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = leviorColors.secondaryText,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = config.clipboardLinkAutoDetectEnabled,
+                                onCheckedChange = viewModel::setClipboardLinkAutoDetectEnabled,
+                                colors = SwitchDefaults.colors(checkedTrackColor = leviorColors.accent),
+                            )
+                        }
+
+                        HorizontalDivider(color = leviorColors.hairline)
+
                         Text("悬浮摇杆形态", style = MaterialTheme.typography.titleSmall)
                         ChipChoiceRow(
                             options = JoystickStyle.entries,
@@ -553,9 +577,14 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val appVersion = remember(context) {
+                                runCatching {
+                                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                                }.getOrNull().orEmpty().ifBlank { "1.0.1" }
+                            }
                             Text("悬锚 · Levior", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "v1.0.0",
+                                text = "v$appVersion",
                                 style = LeviorTypography.CoordinateMono,
                                 color = leviorColors.secondaryText,
                             )

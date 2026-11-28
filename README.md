@@ -29,7 +29,7 @@
 
 - **全屏地图与毛玻璃交互**：启动即 Edge-to-Edge 全屏地图，顶部搜索胶囊、右侧工具栏和底部卡片采用高透明毛玻璃样式（可在设置中关闭），状态栏图标颜色随当前底图明暗自动切换。
 - **4 套境内直连底图**：内置标准中文、高清卫星、极简浅色、暗夜深炭底图，国内网络直接加载、无需代理；同时支持自定义天地图 Token 或瓦片/样式 URL，底层自动完成 GCJ-02 / WGS-84 / BD-09 坐标互转。
-- **免密基础搜索 + 可选高精度增强**：支持直接粘贴经纬度或地图分享链接、系统地理编码与境内直连检索；在设置中填入个人免费高德或天地图 Key 可大幅提升中文 POI 搜索完整度（内置桌面模式控制台入口，支持复制后一键返回填入）。
+- **免密基础搜索 + 剪贴板分享短链识别**：支持直接粘贴经纬度、地图分享短链（高德 / 百度 / 腾讯 / Google / Apple 分享链接切回应用自动识别并提示预览）、系统地理编码与境内直连检索；设置中可填入个人免费高德或天地图 Key 增强中文 POI 搜索（内置桌面控制台入口，复制后一键返回填入）。
 - **防误触选点**：
   - 点击搜索结果先飞到目标并落蓝色预览点，确认后再点「设为落点」，也可一键「返回搜索」保留原列表；
   - 地图轻点不改点，长按或开启「中心准星」模式微调后再确认落点。
@@ -64,8 +64,8 @@
 
 产物输出路径：
 
-- Debug：`app/build/outputs/apk/debug/app-debug.apk`
-- Release：`app/build/outputs/apk/release/app-release-unsigned.apk`
+- Debug：`app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`（及 `universal` / `armeabi-v7a` / `x86_64`）
+- Release：`app/build/outputs/apk/release/app-arm64-v8a-release.apk`（主流手机推荐，约 17 MB）及 `app-universal-release.apk`
 
 ## 模块结构
 

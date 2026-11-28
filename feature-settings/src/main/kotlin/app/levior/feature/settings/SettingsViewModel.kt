@@ -56,6 +56,10 @@ class SettingsViewModel @Inject constructor(
         preferences.setGlassEffectEnabled(enabled)
     }
 
+    fun setClipboardLinkAutoDetectEnabled(enabled: Boolean) = viewModelScope.launch {
+        preferences.setClipboardLinkAutoDetectEnabled(enabled)
+    }
+
     fun setDriftEnabled(enabled: Boolean) = viewModelScope.launch {
         preferences.setDriftEnabled(enabled)
     }

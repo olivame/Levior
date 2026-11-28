@@ -43,6 +43,7 @@ data class MockConfig(
     val driveSpeedMps: Double = MotionMode.DRIVE.defaultSpeedMps,
     val displaySystem: CoordinateSystem = CoordinateSystem.WGS84,
     val glassEffectEnabled: Boolean = true,
+    val clipboardLinkAutoDetectEnabled: Boolean = true,
     val joystickStyle: JoystickStyle = JoystickStyle.WHEEL,
     val joystickAutoFadeSeconds: Int = 3,
     val mapStylePreset: MapStylePreset = MapStylePreset.STANDARD,
