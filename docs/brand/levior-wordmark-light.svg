@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 96" width="760" height="192">
+  <title>Levior Brand Wordmark (Light)</title>
+  <rect width="380" height="96" rx="16" fill="#FAFBFC"/>
+  <rect x="0.5" y="0.5" width="379" height="95" rx="15.5" fill="none" stroke="#E5E7EB" stroke-width="1"/>
+  <!-- Emblem scaled to 64x64 at (22, 16) -->
+  <g transform="translate(22, 16) scale(0.5926)">
+    <rect x="0" y="0" width="108" height="108" rx="26" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.6"/>
+    <circle cx="54" cy="39.5" r="15.2" fill="#181A1E"/>
+    <ellipse cx="54" cy="71.5" rx="31.5" ry="10" fill="none" stroke="#98A2B3" stroke-width="3"/>
+    <circle cx="54" cy="71.5" r="4.6" fill="#007AFF"/>
+  </g>
+  <!-- Typography -->
+  <text x="104" y="53" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="30" font-weight="600" letter-spacing="-0.6" fill="#181A1E">Levior</text>
+  <line x1="204" y1="33" x2="204" y2="53" stroke="#CBD5E1" stroke-width="1.2"/>
+  <text x="218" y="51" font-family="'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="500" letter-spacing="2" fill="#64748B">悬锚</text>
+  <text x="104" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="500" letter-spacing="0.8" fill="#94A3B8">PRECISION LOCATION SIMULATOR</text>
+</svg>

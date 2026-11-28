@@ -1,0 +1,94 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/brand/levior-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/brand/levior-wordmark-light.svg" />
+    <img alt="Levior 悬锚" src="./docs/brand/levior-wordmark-light.svg" width="380" />
+  </picture>
+</p>
+
+<p align="center">
+  <strong>悬锚（Levior）</strong> — 开源、免费、免 Root 的现代 Android 虚拟定位工具（Android 10–17）
+</p>
+
+<p align="center">
+  <a href="./LICENSE"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/License-AGPL--3.0--only-111827?style=flat-square" /></a>
+  <img alt="Android 10–17" src="https://img.shields.io/badge/Android-10%20--%2017%20(API%2029--37)-007AFF?style=flat-square" />
+  <img alt="Kotlin & Compose" src="https://img.shields.io/badge/Kotlin%20%2B%20Compose-Material%203-334155?style=flat-square" />
+  <img alt="16 KB Page Ready" src="https://img.shields.io/badge/16%20KB%20Page-Ready-1E293B?style=flat-square" />
+</p>
+
+---
+
+## 界面预览
+
+| 首页（标准中文底图） | 搜索先预览再落点 | 卫星图 + 悬浮摇杆 | 暗夜底图 + 收藏侧栏 |
+| :---: | :---: | :---: | :---: |
+| <img src="./docs/screenshots/01_home.png" width="210" alt="首页标准底图" /> | <img src="./docs/screenshots/02_search_preview.png" width="210" alt="搜索预览确认" /> | <img src="./docs/screenshots/03_joystick.png" width="210" alt="卫星图与悬浮摇杆" /> | <img src="./docs/screenshots/04_dark_sidebar.png" width="210" alt="暗夜底图与侧栏" /> |
+
+## 功能特性
+
+- **全屏地图与毛玻璃交互**：启动即 Edge-to-Edge 全屏地图，顶部搜索胶囊、右侧工具栏和底部卡片采用高透明毛玻璃样式（可在设置中关闭），状态栏图标颜色随当前底图明暗自动切换。
+- **4 套境内直连底图**：内置标准中文、高清卫星、极简浅色、暗夜深炭底图，国内网络直接加载、无需代理；同时支持自定义天地图 Token 或瓦片/样式 URL，底层自动完成 GCJ-02 / WGS-84 / BD-09 坐标互转。
+- **免密基础搜索 + 可选高精度增强**：支持直接粘贴经纬度或地图分享链接、系统地理编码与境内直连检索；在设置中填入个人免费高德或天地图 Key 可大幅提升中文 POI 搜索完整度（内置桌面模式控制台入口，支持复制后一键返回填入）。
+- **防误触选点**：
+  - 点击搜索结果先飞到目标并落蓝色预览点，确认后再点「设为落点」，也可一键「返回搜索」保留原列表；
+  - 地图轻点不改点，长按或开启「中心准星」模式微调后再确认落点。
+- **高透明跨应用悬浮摇杆**：支持圆形方向盘 / 八向微调两种模式，步行、跑步、骑行、驾车四档速度切换与自然微漂移；外框任意空白区域单手平滑拖拽，静置自动变淡，支持一键收边停靠。
+- **收藏与最近记录**：左侧 2/3 毛玻璃抽屉管理收藏和历史记录，支持一键跳转。
+- **Android 17（API 37）适配**：`compileSdk = 37` / `targetSdk = 37`，支持 16 KB 内存页对齐、大屏/折叠屏自适应布局、预测性返回与单色主题图标。
+
+## 当前限制（关于 Root）
+
+> **现阶段暂未支持 Root 模式**。目前仅通过 Android 系统官方「开发者选项 → 选择模拟位置信息应用」接口实现免 Root 定位模拟，未包含 Root / LSPosed 底层注入或反检测能力。如果你的目标应用会强检测模拟位置标志，请先使用支持 Root 的工具；Root 模式后续将视情况评估补充。
+
+## 使用步骤
+
+1. 安装 APK，打开手机 **系统设置 → 开发者选项 → 选择模拟位置信息应用**，选中 **悬锚（Levior）**；
+2. 打开应用，按需授予位置、通知及悬浮窗权限（权限状态可在「设置」页一键自检）；
+3. 通过搜索、长按、中心准星或坐标输入确定落点，点击 **开始模拟**；需要实时移动时点击右侧栏开启 **悬浮摇杆**。
+
+## 源码构建
+
+环境要求：
+
+- JDK 21 / 25（推荐 Android Studio 内置 JBR）
+- Android SDK Platform 37（`android-37.0`）
+
+```bash
+# 运行单元测试并构建 Debug APK
+./gradlew testDebugUnitTest assembleDebug
+
+# 构建开启 R8 混淆与资源压缩的 Release APK
+./gradlew assembleRelease
+```
+
+产物输出路径：
+
+- Debug：`app/build/outputs/apk/debug/app-debug.apk`
+- Release：`app/build/outputs/apk/release/app-release-unsigned.apk`
+
+## 模块结构
+
+采用多模块解耦设计，地图引擎与定位引擎均通过接口隔离，方便替换扩展：
+
+```text
+Levior/
+├── app/                   # 应用入口、Hilt 装配、常驻地图容器与自适应壳
+├── core-model/            # 纯 Kotlin 领域模型与 WGS-84 / GCJ-02 / BD-09 坐标转换
+├── core-location/         # 前台模拟定位服务、状态机、微漂移与权限自检
+├── core-data/             # Room (KSP) 本地数据库与 DataStore 偏好配置
+├── core-map-api/          # 地图渲染与地理编码抽象接口
+├── map-maplibre/          # MapLibre Native 13.x 渲染实现、境内底图与多源地理编码
+├── core-designsystem/     # Material 3 主题、Haze 毛玻璃组件、内置桌面控制台 WebView
+├── feature-map/           # 主地图、胶囊搜索、预览确认、中心准星与坐标输入
+├── feature-library/       # 收藏与最近历史抽屉面板
+├── feature-joystick/      # 独立跨应用悬浮摇杆服务
+└── feature-settings/      # 权限体检、底图/搜索 Key 配置、摇杆与精度偏好设置
+```
+
+## 开源许可、贡献与商标
+
+- **开源协议**：本项目源代码依据 **[GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](./LICENSE)** 开源。
+- **参与贡献**：欢迎提 Issue 与 PR，贡献前请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 并同意 [CLA.md](./CLA.md)。
+- **商标声明**：**悬锚 / Levior** 名称、应用包名（`app.levior.geo`）及官方 Logo / 品牌图形资产受 [TRADEMARK.md](./TRADEMARK.md) 保护，不随源代码一并授权；二次分发需遵守 `AGPL-3.0-only` 并更换名称、包名及品牌图标。
+- **合规提示**：本工具仅用于 Android 位置相关开发调试、地图功能验证与正常合法测试用途，请遵守当地法律法规及第三方服务条款。

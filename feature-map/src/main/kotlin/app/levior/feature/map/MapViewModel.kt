@@ -1,0 +1,671 @@
+package app.levior.feature.map
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.location.Location
+import android.location.LocationManager
+import android.os.Build
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import app.levior.core.data.prefs.LeviorPreferencesRepository
+import app.levior.core.data.repo.PlaceRepository
+import app.levior.core.location.LocationEngineController
+import app.levior.core.location.PermissionPreflightChecker
+import app.levior.core.map.GeocodingService
+import app.levior.core.map.MapCameraTarget
+import app.levior.core.map.MapCanvasRenderer
+import app.levior.core.map.SearchAuthConfig
+import app.levior.core.model.CoordinateParser
+import app.levior.core.model.CoordinateSystem
+import app.levior.core.model.GeoPoint
+import app.levior.core.model.GeocodedPlace
+import app.levior.core.model.HistoryEntry
+import app.levior.core.model.MapStylePreset
+import app.levior.core.model.MockConfig
+import app.levior.core.model.MockSessionState
+import app.levior.core.model.PermissionHealth
+import app.levior.core.model.SavedPlace
+import app.levior.feature.joystick.JoystickOverlayService
+import app.levior.feature.library.LibraryTab
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+data class MapUiState(
+    val selectedPoint: GeoPoint = GeoPoint.DEFAULT_BEIJING,
+    val selectedName: String = "北京市中心",
+    val selectedAddress: String = "",
+    val viewportCenter: GeoPoint = GeoPoint.DEFAULT_BEIJING,
+    val cameraTarget: MapCameraTarget = MapCameraTarget(GeoPoint.DEFAULT_BEIJING, zoom = 14.5, animate = false, requestId = 1L),
+    val searchQuery: String = "",
+    val searchResults: List<GeocodedPlace> = emptyList(),
+    val previewPlace: GeocodedPlace? = null,
+    val recentSearches: List<String> = emptyList(),
+    val isSearchPanelOpen: Boolean = false,
+    val isSearching: Boolean = false,
+    val searchEmptyHint: Boolean = false,
+    val showLayerPicker: Boolean = false,
+    val isCrosshairPickMode: Boolean = false,
+    val showCoordinateDialog: Boolean = false,
+    val showPermissionSheet: Boolean = false,
+    val showSearchKeySheet: Boolean = false,
+    val isValidatingKey: Boolean = false,
+    val keyValidationMessage: String? = null,
+    val keyValidationSuccess: Boolean = false,
+    val selectedLibraryTab: LibraryTab = LibraryTab.FAVORITES,
+    val sessionState: MockSessionState = MockSessionState.Idle,
+    val config: MockConfig = MockConfig(),
+    val permissionHealth: PermissionHealth = PermissionHealth(),
+    val joystickVisible: Boolean = false,
+    val savedPlaces: List<SavedPlace> = emptyList(),
+    val historyEntries: List<HistoryEntry> = emptyList(),
+    val snackbarMessage: String? = null,
+)
+
+@HiltViewModel
+class MapViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
+    val mapRenderer: MapCanvasRenderer,
+    private val geocodingService: GeocodingService,
+    private val locationController: LocationEngineController,
+    private val permissionChecker: PermissionPreflightChecker,
+    private val preferences: LeviorPreferencesRepository,
+    private val placeRepository: PlaceRepository,
+) : ViewModel() {
+
+    private val localState = MutableStateFlow(MapUiState())
+    private val permissionHealth = MutableStateFlow(permissionChecker.inspect())
+    private var searchJob: Job? = null
+    private var reverseJob: Job? = null
+    private var cameraRequestCounter = 1L
+    private var showedLongPressTip = false
+
+    private val engineFlow = combine(
+        locationController.sessionState,
+        preferences.configFlow,
+        locationController.joystickVisible,
+        preferences.recentSearchesFlow,
+    ) { session, config, joyVisible, recent ->
+        EngineSnapshot(session, config, joyVisible, recent)
+    }
+
+    private val libraryFlow = combine(
+        placeRepository.observeSavedPlaces(),
+        placeRepository.observeHistory(),
+    ) { saved, history ->
+        saved to history
+    }
+
+    val uiState: StateFlow<MapUiState> = combine(
+        localState,
+        permissionHealth,
+        engineFlow,
+        libraryFlow,
+    ) { local, health, engine, (saved, history) ->
+        local.copy(
+            sessionState = engine.session,
+            config = engine.config,
+            joystickVisible = engine.joystickVisible,
+            recentSearches = engine.recentSearches,
+            savedPlaces = saved,
+            historyEntries = history,
+            permissionHealth = health,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = MapUiState(),
+    )
+
+    init {
+        viewModelScope.launch {
+            preferences.configFlow.collect { cfg ->
+                locationController.updateConfig(cfg)
+            }
+        }
+        // Center on real device location on cold launch when permission is already granted and idle
+        if (locationController.sessionState.value !is MockSessionState.Running) {
+            readBestRealLocation()?.let { realPoint ->
+                moveToPoint(realPoint, "当前位置", "", animate = false)
+                resolveAddressAsync(realPoint)
+            }
+        }
+    }
+
+    fun refreshPermissions() {
+        permissionHealth.value = permissionChecker.inspect()
+    }
+
+    fun onCameraIdle(center: GeoPoint, zoom: Double) {
+        localState.update { it.copy(viewportCenter = center.toWgs84()) }
+    }
+
+    fun onMapBlankTap() {
+        val current = localState.value
+        val hadOverlayOpen = current.isSearchPanelOpen || current.showLayerPicker
+        localState.update {
+            it.copy(
+                isSearchPanelOpen = false,
+                showLayerPicker = false,
+                snackbarMessage = if (!hadOverlayOpen && !current.isCrosshairPickMode && !showedLongPressTip) {
+                    showedLongPressTip = true
+                    "长按地图落锚，或点右侧准星精准选点"
+                } else {
+                    it.snackbarMessage
+                },
+            )
+        }
+    }
+
+    fun onMapLongPress(point: GeoPoint) {
+        val wgs = point.toWgs84()
+        localState.update {
+            it.copy(
+                selectedPoint = wgs,
+                selectedName = "地图落点",
+                selectedAddress = "",
+                previewPlace = null,
+                isSearchPanelOpen = false,
+                showLayerPicker = false,
+                isCrosshairPickMode = false,
+            )
+        }
+        if (locationController.sessionState.value is MockSessionState.Running) {
+            locationController.teleport(wgs, "地图落点")
+        }
+        resolveAddressAsync(wgs)
+    }
+
+    fun onToggleCrosshairPickMode() {
+        localState.update {
+            it.copy(
+                isCrosshairPickMode = !it.isCrosshairPickMode,
+                isSearchPanelOpen = false,
+                showLayerPicker = false,
+            )
+        }
+    }
+
+    fun onConfirmCrosshairPick() {
+        val target = localState.value.viewportCenter.toWgs84()
+        localState.update {
+            it.copy(
+                selectedPoint = target,
+                selectedName = "精准落点",
+                selectedAddress = "",
+                isCrosshairPickMode = false,
+            )
+        }
+        if (locationController.sessionState.value is MockSessionState.Running) {
+            locationController.teleport(target, "精准落点")
+        }
+        resolveAddressAsync(target)
+    }
+
+    fun onSearchFocusChanged(focused: Boolean) {
+        if (focused) {
+            localState.update {
+                it.copy(
+                    isSearchPanelOpen = true,
+                    previewPlace = null,
+                    showLayerPicker = false,
+                )
+            }
+        }
+    }
+
+    fun onCloseSearchPanel() {
+        localState.update {
+            it.copy(
+                isSearchPanelOpen = false,
+                previewPlace = null,
+                searchResults = emptyList(),
+                searchEmptyHint = false,
+            )
+        }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        localState.update {
+            it.copy(
+                searchQuery = query,
+                isSearchPanelOpen = true,
+                previewPlace = null,
+                searchEmptyHint = false,
+            )
+        }
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            localState.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            delay(260)
+            executeSearch(query = query, isFullSearch = false)
+        }
+    }
+
+    fun onSearchSubmit(overrideQuery: String? = null) {
+        val q = (overrideQuery ?: localState.value.searchQuery).trim()
+        if (q.isEmpty()) return
+        searchJob?.cancel()
+        localState.update { it.copy(searchQuery = q, isSearchPanelOpen = true) }
+        searchJob = viewModelScope.launch {
+            preferences.recordRecentSearch(q)
+            executeSearch(query = q, isFullSearch = true)
+        }
+    }
+
+    fun onClearRecentSearches() = viewModelScope.launch {
+        preferences.clearRecentSearches()
+    }
+
+    private suspend fun executeSearch(query: String, isFullSearch: Boolean) {
+        localState.update { it.copy(isSearching = true, searchEmptyHint = false) }
+        val current = uiState.value
+        val auth = SearchAuthConfig(
+            amapWebKey = current.config.amapWebKey,
+            tiandituToken = current.config.tiandituToken,
+        )
+        val result = if (isFullSearch) {
+            geocodingService.search(query, current.viewportCenter, auth)
+        } else {
+            geocodingService.suggest(query, current.viewportCenter, auth)
+        }
+        val list = result.getOrDefault(emptyList())
+        localState.update { state ->
+            state.copy(
+                isSearching = false,
+                searchResults = list,
+                searchEmptyHint = list.isEmpty() && result.isSuccess,
+                snackbarMessage = result.exceptionOrNull()?.let { "网络搜索暂不可用，可直接粘贴坐标或配置高德 Key" },
+            )
+        }
+    }
+
+    /**
+     * Tapping a search result previews it on the map first without committing or teleporting.
+     * Preserves searchQuery & searchResults so the user can return to the search list in 1 tap or Back gesture.
+     */
+    fun onPreviewGeocodedPlace(place: GeocodedPlace) {
+        val wgs = place.point.toWgs84()
+        cameraRequestCounter++
+        localState.update {
+            it.copy(
+                previewPlace = place,
+                isSearchPanelOpen = false,
+                showLayerPicker = false,
+                isCrosshairPickMode = false,
+                cameraTarget = MapCameraTarget(
+                    center = wgs,
+                    zoom = 16.0,
+                    animate = true,
+                    requestId = cameraRequestCounter,
+                ),
+            )
+        }
+    }
+
+    fun onReturnToSearchResults() {
+        localState.update {
+            it.copy(
+                previewPlace = null,
+                isSearchPanelOpen = true,
+            )
+        }
+    }
+
+    fun onDismissPreview() {
+        localState.update {
+            it.copy(
+                previewPlace = null,
+                isSearchPanelOpen = false,
+            )
+        }
+    }
+
+    fun onConfirmPreviewPlace() {
+        val place = localState.value.previewPlace ?: return
+        viewModelScope.launch {
+            preferences.recordRecentSearch(place.name)
+        }
+        moveToPoint(place.point, place.name, place.address)
+        localState.update {
+            it.copy(
+                previewPlace = null,
+                searchQuery = "",
+                searchResults = emptyList(),
+                isSearchPanelOpen = false,
+                searchEmptyHint = false,
+            )
+        }
+    }
+
+    fun onPickLibraryPoint(point: GeoPoint, name: String) {
+        moveToPoint(point, name, "")
+        resolveAddressAsync(point.toWgs84())
+    }
+
+    fun onCoordinateInputSubmitted(latText: String, lonText: String, system: CoordinateSystem) {
+        val parsed = CoordinateParser.parse("$latText, $lonText", system)
+        if (parsed == null) {
+            localState.update { it.copy(snackbarMessage = "坐标格式无效，请检查经纬度范围") }
+            return
+        }
+        val wgs = parsed.toWgs84()
+        localState.update { it.copy(showCoordinateDialog = false) }
+        moveToPoint(wgs, "坐标落点", parsed.formatTabular(6))
+        resolveAddressAsync(wgs)
+    }
+
+    fun onStartOrStopSimulation() {
+        val current = locationController.sessionState.value
+        if (current is MockSessionState.Running) {
+            locationController.stopSimulation()
+            if (locationController.joystickVisible.value) {
+                JoystickOverlayService.hide(appContext)
+            }
+            return
+        }
+
+        val health = permissionChecker.inspect()
+        permissionHealth.value = health
+        if (!health.canStartMockLocation) {
+            localState.update { it.copy(showPermissionSheet = true) }
+            return
+        }
+
+        val state = uiState.value
+        val started = locationController.startSimulation(state.selectedPoint, state.selectedName)
+        if (started) {
+            viewModelScope.launch {
+                placeRepository.recordHistory(
+                    name = state.selectedName,
+                    address = state.selectedAddress,
+                    point = state.selectedPoint,
+                    retentionDays = state.config.historyRetentionDays,
+                )
+            }
+        } else {
+            localState.update { it.copy(showPermissionSheet = true) }
+        }
+    }
+
+    fun onTogglePause() {
+        locationController.togglePause()
+    }
+
+    fun onToggleJoystick() {
+        val health = permissionChecker.inspect()
+        permissionHealth.value = health
+        if (!health.canShowJoystick) {
+            localState.update { it.copy(showPermissionSheet = true) }
+            return
+        }
+        if (locationController.joystickVisible.value) {
+            JoystickOverlayService.hide(appContext)
+        } else {
+            JoystickOverlayService.show(appContext)
+        }
+    }
+
+    fun onToggleLayerPicker() {
+        localState.update { it.copy(showLayerPicker = !it.showLayerPicker, isSearchPanelOpen = false) }
+    }
+
+    fun onSelectMapStylePreset(preset: MapStylePreset) = viewModelScope.launch {
+        preferences.setMapStylePreset(preset)
+        localState.update { it.copy(showLayerPicker = false) }
+    }
+
+    fun onToggleFavoriteCurrent() {
+        val state = uiState.value
+        viewModelScope.launch {
+            placeRepository.savePlace(
+                name = state.selectedName,
+                address = state.selectedAddress,
+                point = state.selectedPoint,
+            )
+            localState.update { it.copy(snackbarMessage = "已收藏「${state.selectedName}」") }
+        }
+    }
+
+    fun onTogglePin(place: SavedPlace) = viewModelScope.launch {
+        placeRepository.togglePin(place)
+    }
+
+    fun onRenamePlace(id: Long, newName: String, groupName: String) = viewModelScope.launch {
+        placeRepository.renamePlace(id, newName, groupName)
+    }
+
+    fun onDeletePlace(id: Long) = viewModelScope.launch {
+        placeRepository.deleteSavedPlace(id)
+    }
+
+    fun onDeleteHistory(id: Long) = viewModelScope.launch {
+        placeRepository.deleteHistoryEntry(id)
+    }
+
+    fun onClearHistory() = viewModelScope.launch {
+        placeRepository.clearHistory()
+    }
+
+    fun onSelectLibraryTab(tab: LibraryTab) {
+        localState.update { it.copy(selectedLibraryTab = tab) }
+    }
+
+    fun onShowCoordinateDialog(show: Boolean) {
+        localState.update { it.copy(showCoordinateDialog = show, showLayerPicker = false) }
+    }
+
+    fun onShowPermissionSheet(show: Boolean) {
+        localState.update { it.copy(showPermissionSheet = show) }
+    }
+
+    fun onShowSearchKeySheet(show: Boolean) {
+        localState.update {
+            it.copy(
+                showSearchKeySheet = show,
+                keyValidationMessage = if (show) null else it.keyValidationMessage,
+                isValidatingKey = false,
+            )
+        }
+    }
+
+    fun onVerifyAndSaveSearchKeys(amapKey: String, tiandituToken: String) = viewModelScope.launch {
+        val cleanAmap = amapKey.trim()
+        val cleanTdt = tiandituToken.trim()
+        val hadSavedKeys = uiState.value.config.hasEnhancedSearchKey
+
+        if (cleanAmap.isNotEmpty()) {
+            localState.update { it.copy(isValidatingKey = true, keyValidationMessage = "正在校验高德 Web 服务 Key...") }
+            val result = geocodingService.validateAmapWebKey(cleanAmap)
+            if (!result.valid) {
+                localState.update {
+                    it.copy(
+                        isValidatingKey = false,
+                        keyValidationSuccess = false,
+                        keyValidationMessage = result.message,
+                    )
+                }
+                return@launch
+            }
+            preferences.setAmapWebKey(cleanAmap)
+            preferences.setTiandituToken(cleanTdt)
+            localState.update {
+                it.copy(
+                    isValidatingKey = false,
+                    keyValidationSuccess = true,
+                    keyValidationMessage = result.message,
+                    showSearchKeySheet = false,
+                    snackbarMessage = "已启用高德高精度搜索",
+                )
+            }
+            val pendingQuery = localState.value.searchQuery.trim()
+            if (pendingQuery.isNotEmpty()) {
+                executeSearch(pendingQuery, isFullSearch = true)
+            }
+        } else if (cleanTdt.isNotEmpty()) {
+            preferences.setAmapWebKey("")
+            preferences.setTiandituToken(cleanTdt)
+            localState.update {
+                it.copy(
+                    isValidatingKey = false,
+                    keyValidationSuccess = true,
+                    showSearchKeySheet = false,
+                    snackbarMessage = "已保存天地图 Token 并启用",
+                )
+            }
+        } else if (hadSavedKeys) {
+            preferences.setAmapWebKey("")
+            preferences.setTiandituToken("")
+            localState.update {
+                it.copy(
+                    isValidatingKey = false,
+                    keyValidationSuccess = true,
+                    showSearchKeySheet = false,
+                    snackbarMessage = "已清空搜索 Key，切回免密基础搜索",
+                )
+            }
+        } else {
+            localState.update {
+                it.copy(
+                    isValidatingKey = false,
+                    keyValidationSuccess = false,
+                    keyValidationMessage = "请先粘贴高德 Web 服务 Key 或天地图 Token",
+                )
+            }
+        }
+    }
+
+    fun onCycleDisplaySystem() = viewModelScope.launch {
+        val systems = CoordinateSystem.entries
+        val current = uiState.value.config.displaySystem
+        val next = systems[(systems.indexOf(current) + 1) % systems.size]
+        preferences.setDisplaySystem(next)
+    }
+
+    fun onRecenterClick() {
+        val state = uiState.value
+        val running = state.sessionState as? MockSessionState.Running
+        if (running != null) {
+            flyCameraTo(running.currentPoint, zoom = 15.5)
+            return
+        }
+        val realLoc = readBestRealLocation()
+        if (realLoc != null) {
+            moveToPoint(realLoc, "当前位置", "")
+            resolveAddressAsync(realLoc)
+        } else {
+            flyCameraTo(state.selectedPoint, zoom = 15.0)
+        }
+    }
+
+    fun clearSnackbar() {
+        localState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun developerOptionsIntent(): Intent = permissionChecker.createDeveloperOptionsIntent()
+    fun overlaySettingsIntent(): Intent = permissionChecker.createOverlaySettingsIntent()
+
+    private fun moveToPoint(
+        point: GeoPoint,
+        name: String,
+        address: String,
+        animate: Boolean = true,
+    ) {
+        val wgs = point.toWgs84()
+        cameraRequestCounter++
+        localState.update {
+            it.copy(
+                selectedPoint = wgs,
+                selectedName = name,
+                selectedAddress = address,
+                cameraTarget = MapCameraTarget(
+                    center = wgs,
+                    zoom = 15.5,
+                    animate = animate,
+                    requestId = cameraRequestCounter,
+                ),
+            )
+        }
+        if (locationController.sessionState.value is MockSessionState.Running) {
+            locationController.teleport(wgs, name)
+        }
+    }
+
+    private fun flyCameraTo(point: GeoPoint, zoom: Double) {
+        val wgs = point.toWgs84()
+        cameraRequestCounter++
+        localState.update {
+            it.copy(
+                cameraTarget = MapCameraTarget(
+                    center = wgs,
+                    zoom = zoom,
+                    animate = true,
+                    requestId = cameraRequestCounter,
+                )
+            )
+        }
+    }
+
+    private fun resolveAddressAsync(wgs: GeoPoint) {
+        reverseJob?.cancel()
+        reverseJob = viewModelScope.launch {
+            val cfg = uiState.value.config
+            val auth = SearchAuthConfig(
+                amapWebKey = cfg.amapWebKey,
+                tiandituToken = cfg.tiandituToken,
+            )
+            val resolved = geocodingService.reverseGeocode(wgs, auth).getOrNull() ?: return@launch
+            localState.update { state ->
+                if (state.selectedPoint == wgs) {
+                    state.copy(
+                        selectedName = resolved.name.ifBlank { state.selectedName },
+                        selectedAddress = resolved.address,
+                    )
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readBestRealLocation(): GeoPoint? {
+        val health = permissionChecker.inspect()
+        if (!health.fineLocationGranted && !health.coarseLocationGranted) return null
+        val lm = appContext.getSystemService(LocationManager::class.java) ?: return null
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
+        var best: Location? = null
+        for (p in providers) {
+            val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (best == null || loc.time > best.time) {
+                best = loc
+            }
+        }
+        return best?.let { GeoPoint(it.latitude, it.longitude, CoordinateSystem.WGS84) }
+            ?.takeIf { it.isValid }
+    }
+
+    private data class EngineSnapshot(
+        val session: MockSessionState,
+        val config: MockConfig,
+        val joystickVisible: Boolean,
+        val recentSearches: List<String>,
+    )
+}

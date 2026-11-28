@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <title>Levior App Icon (Dark)</title>
+  <rect x="0" y="0" width="108" height="108" rx="24" fill="#181B20"/>
+  <rect x="0.5" y="0.5" width="107" height="107" rx="23.5" fill="none" stroke="#2A2F38" stroke-width="1"/>
+  <!-- Floating ceramic-white sphere -->
+  <circle cx="54" cy="39.5" r="15.2" fill="#F4F6F8"/>
+  <!-- Elliptical coordinate ring -->
+  <ellipse cx="54" cy="71.5" rx="31.5" ry="10" fill="none" stroke="#5A6475" stroke-width="3"/>
+  <!-- Cobalt anchor dot -->
+  <circle cx="54" cy="71.5" r="4.6" fill="#3B9EFF"/>
+</svg>
