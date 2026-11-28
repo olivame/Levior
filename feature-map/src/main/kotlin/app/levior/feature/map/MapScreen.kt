@@ -66,6 +66,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
@@ -253,7 +254,7 @@ fun MapScreen(
                 focusManager.clearFocus()
                 viewModel.onCloseSearchPanel()
             }
-            state.isCrosshairPickMode -> viewModel.onToggleCrosshairPickMode()
+            state.isCrosshairPickMode -> viewModel.onCancelCrosshairPick()
             state.showLayerPicker -> viewModel.onToggleLayerPicker()
         }
     }
@@ -437,6 +438,7 @@ fun MapScreen(
                                         displaySystem = state.config.displaySystem,
                                         onBackToSearch = viewModel::onReturnToSearchResults,
                                         onDismiss = viewModel::onDismissPreview,
+                                        onRouteHere = viewModel::onRouteToPreviewPlace,
                                         onConfirm = viewModel::onConfirmPreviewPlace,
                                     )
                                 } ?: ActiveAnchorSummaryCard(
@@ -588,9 +590,11 @@ fun MapScreen(
                                 CrosshairConfirmBanner(
                                     hazeState = hazeState,
                                     glassEnabled = glassEnabled,
+                                    title = state.routeMapPickSlot?.let { "选定路线${it.label}" } ?: "中心准星",
+                                    confirmText = state.routeMapPickSlot?.let { "确认${it.label}" } ?: "确认落点",
                                     centerPoint = state.viewportCenter,
                                     displaySystem = state.config.displaySystem,
-                                    onCancel = viewModel::onToggleCrosshairPickMode,
+                                    onCancel = viewModel::onCancelCrosshairPick,
                                     onConfirm = viewModel::onConfirmCrosshairPick,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -611,6 +615,7 @@ fun MapScreen(
                                         displaySystem = state.config.displaySystem,
                                         onBackToSearch = viewModel::onReturnToSearchResults,
                                         onDismiss = viewModel::onDismissPreview,
+                                        onRouteHere = viewModel::onRouteToPreviewPlace,
                                         onConfirm = viewModel::onConfirmPreviewPlace,
                                     )
                                 } ?: ActiveAnchorSummaryCard(
@@ -834,10 +839,14 @@ fun MapScreen(
 
     if (state.showRouteSheet) {
         RoutePlannerBottomSheet(
-            startName = state.selectedName,
-            startPoint = state.selectedPoint,
+            startName = state.routeStartName.ifBlank { state.selectedName },
+            startPoint = state.routeStartPoint ?: state.selectedPoint,
             endName = state.routeEndName,
             endPoint = state.routeEndPoint,
+            activeSearchSlot = state.activeRouteSearchSlot,
+            searchQuery = state.routeSearchQuery,
+            searchResults = state.routeSearchResults,
+            isSearching = state.isRouteSearching,
             profile = state.routeProfile,
             loopMode = state.routeLoopMode,
             plannedRoute = state.plannedRoute ?: state.routePlayback?.route,
@@ -845,8 +854,14 @@ fun MapScreen(
             savedPlaces = state.savedPlaces,
             displaySystem = state.config.displaySystem,
             onDismiss = { viewModel.onShowRouteSheet(false) },
-            onUseViewportCenterAsEnd = viewModel::onSetRouteEndFromViewport,
-            onSelectSavedAsEnd = viewModel::onSetRouteEndFromSaved,
+            onSelectSlot = viewModel::onSelectRouteSearchSlot,
+            onSwapEndpoints = viewModel::onSwapRouteEndpoints,
+            onSearchQueryChange = viewModel::onRouteSearchQueryChanged,
+            onSearchSubmit = viewModel::onRouteSearchSubmit,
+            onPickSearchPlace = viewModel::onPickRouteSearchPlace,
+            onPickSavedPlace = viewModel::onPickRouteSavedPlace,
+            onUseCurrentAnchor = viewModel::onUseCurrentAnchorForRouteSlot,
+            onPickOnMap = viewModel::onStartRouteMapPick,
             onSelectProfile = viewModel::onSelectRouteProfile,
             onSelectLoopMode = viewModel::onSelectRouteLoopMode,
             onPlanRoute = viewModel::onPlanRoute,
@@ -1823,6 +1838,10 @@ private fun RoutePlannerBottomSheet(
     startPoint: GeoPoint,
     endName: String,
     endPoint: GeoPoint?,
+    activeSearchSlot: RouteEndpointSlot?,
+    searchQuery: String,
+    searchResults: List<GeocodedPlace>,
+    isSearching: Boolean,
     profile: RouteProfile,
     loopMode: RouteLoopMode,
     plannedRoute: SimulatedRoute?,
@@ -1830,8 +1849,14 @@ private fun RoutePlannerBottomSheet(
     savedPlaces: List<SavedPlace>,
     displaySystem: CoordinateSystem,
     onDismiss: () -> Unit,
-    onUseViewportCenterAsEnd: () -> Unit,
-    onSelectSavedAsEnd: (SavedPlace) -> Unit,
+    onSelectSlot: (RouteEndpointSlot?) -> Unit,
+    onSwapEndpoints: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onSearchSubmit: () -> Unit,
+    onPickSearchPlace: (GeocodedPlace) -> Unit,
+    onPickSavedPlace: (SavedPlace) -> Unit,
+    onUseCurrentAnchor: () -> Unit,
+    onPickOnMap: (RouteEndpointSlot) -> Unit,
     onSelectProfile: (RouteProfile) -> Unit,
     onSelectLoopMode: (RouteLoopMode) -> Unit,
     onPlanRoute: () -> Unit,
@@ -1851,6 +1876,7 @@ private fun RoutePlannerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
@@ -1861,7 +1887,7 @@ private fun RoutePlannerBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("路线模拟与 GPX 轨迹", style = MaterialTheme.typography.titleLarge)
+                Text("路线模拟与 GPX", style = MaterialTheme.typography.titleLarge)
                 if (plannedRoute != null) {
                     TextButton(onClick = onClearRoute) {
                         Text("清除路线", color = leviorColors.secondaryText)
@@ -1869,81 +1895,252 @@ private fun RoutePlannerBottomSheet(
                 }
             }
 
-            // Start & End summary
-            Column(
+            // Dual Start / End interactive card with 1-tap swap
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                    .border(1.dp, leviorColors.hairline, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .border(1.dp, leviorColors.hairline, RoundedCornerShape(16.dp))
+                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
+                Column(modifier = Modifier.weight(1f)) {
+                    // Start slot
+                    val startFocused = activeSearchSlot == RouteEndpointSlot.START
+                    Row(
                         modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF16A34A)),
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (startFocused) leviorColors.accentSoft else Color.Transparent)
+                            .clickable { onSelectSlot(if (startFocused) null else RouteEndpointSlot.START) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF16A34A)),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = startName.ifBlank { "选择起点" },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "起点 · ${startPoint.toSystem(displaySystem).formatTabular(4)}",
+                                style = LeviorTypography.CoordinateMono,
+                                color = leviorColors.secondaryText,
+                                maxLines = 1,
+                            )
+                        }
+                        Text(
+                            text = if (startFocused) "搜索中" else "修改",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = leviorColors.accent,
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = leviorColors.hairline,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "起点：$startName（${startPoint.toSystem(displaySystem).formatTabular(4)}）",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+
+                    // End slot
+                    val endFocused = activeSearchSlot == RouteEndpointSlot.END
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (endFocused) leviorColors.accentSoft else Color.Transparent)
+                            .clickable { onSelectSlot(if (endFocused) null else RouteEndpointSlot.END) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFDC2626)),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (endPoint != null) endName else "点击搜索或选定终点",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (endPoint != null) MaterialTheme.colorScheme.onSurface else leviorColors.secondaryText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (endPoint != null) {
+                                Text(
+                                    text = "终点 · ${endPoint.toSystem(displaySystem).formatTabular(4)}",
+                                    style = LeviorTypography.CoordinateMono,
+                                    color = leviorColors.secondaryText,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (endFocused) "搜索中" else if (endPoint != null) "修改" else "搜索",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = leviorColors.accent,
+                        )
+                    }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+
+                IconButton(
+                    onClick = onSwapEndpoints,
+                    enabled = endPoint != null,
+                    modifier = Modifier.size(36.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFDC2626)),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (endPoint != null) "终点：$endName" else "终点：请先点下方按钮选定",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (endPoint != null) MaterialTheme.colorScheme.onSurface else leviorColors.secondaryText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                    Icon(
+                        imageVector = Icons.Rounded.SwapVert,
+                        contentDescription = "互换起终点",
+                        tint = if (endPoint != null) leviorColors.accent else leviorColors.secondaryText.copy(alpha = 0.4f),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-                Row(
+            }
+
+            // Inline Search & Quick Picker when Start or End slot is active
+            if (activeSearchSlot != null) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f))
+                        .border(1.dp, leviorColors.accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        singleLine = true,
+                        placeholder = { Text("搜索${activeSearchSlot.label}地名、地址或粘贴坐标") },
+                        leadingIcon = {
+                            if (isSearching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = leviorColors.accent,
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { onSearchQueryChange("") }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    // Quick actions: Pick on Map / Use Current Anchor / Favorites
+                    Row(
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(leviorColors.accentSoft)
-                            .clickable(onClick = onUseViewportCenterAsEnd)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("设为当前地图中心", style = MaterialTheme.typography.labelMedium, color = leviorColors.accent)
-                    }
-                    savedPlaces.take(8).forEach { fav ->
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(leviorColors.accentSoft)
+                                .clickable { onPickOnMap(activeSearchSlot) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "地图准星选${activeSearchSlot.label}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = leviorColors.accent,
+                            )
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(MaterialTheme.colorScheme.surface)
                                 .border(1.dp, leviorColors.hairline, CircleShape)
-                                .clickable { onSelectSavedAsEnd(fav) }
+                                .clickable(onClick = onUseCurrentAnchor)
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         ) {
-                            Text(
-                                text = fav.name,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                            )
+                            Text("当前落点", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                        }
+                        savedPlaces.take(6).forEach { fav ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .border(1.dp, leviorColors.hairline, CircleShape)
+                                    .clickable { onPickSavedPlace(fav) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = fav.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    // Live search results
+                    if (searchResults.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            searchResults.take(5).forEach { place ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .clickable { onPickSearchPlace(place) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.LocationOn,
+                                        contentDescription = null,
+                                        tint = leviorColors.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = place.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (place.address.isNotBlank() && place.address != place.name) {
+                                            Text(
+                                                text = place.address,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = leviorColors.secondaryText,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "设为${activeSearchSlot.label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = leviorColors.accent,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1987,7 +2184,15 @@ private fun RoutePlannerBottomSheet(
                 }
             }
 
-            if (plannedRoute != null) {
+            if (isPlanning) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = leviorColors.accent)
+                    Text("正在规划道路路线...", style = MaterialTheme.typography.bodySmall, color = leviorColors.secondaryText)
+                }
+            } else if (plannedRoute != null) {
                 val km = plannedRoute.totalDistanceMeters / 1000.0
                 Text(
                     text = "已就绪：${plannedRoute.source} · ${plannedRoute.waypoints.size} 航点 · ${"%.2f".format(km)} km",
@@ -1996,31 +2201,29 @@ private fun RoutePlannerBottomSheet(
                 )
             }
 
-            // Primary actions: Plan & Start
+            // Primary action: Auto-planned Start button (with manual re-plan fallback if needed)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .border(1.dp, leviorColors.hairline, CircleShape)
-                        .clickable(enabled = !isPlanning, onClick = onPlanRoute),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (isPlanning) "规划中..." else "规划道路路线",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                if (endPoint != null && plannedRoute == null && !isPlanning) {
+                    Box(
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .height(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .border(1.dp, leviorColors.hairline, CircleShape)
+                            .clickable(onClick = onPlanRoute),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("重新规划", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                    }
                 }
                 LeviorPillButton(
                     onClick = onStartRoute,
                     enabled = plannedRoute != null && !isPlanning,
-                    modifier = Modifier.weight(1.1f),
+                    modifier = Modifier.weight(1f),
                 ) {
                     Text(
-                        text = "开始沿线模拟",
+                        text = if (isPlanning) "规划中..." else "开始沿线模拟",
                         style = MaterialTheme.typography.titleSmall,
                     )
                 }
@@ -2155,6 +2358,8 @@ private fun CrosshairConfirmBanner(
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     modifier: Modifier = Modifier,
+    title: String = "中心准星",
+    confirmText: String = "确认落点",
 ) {
     val leviorColors = LocalLeviorColors.current
     val shown = centerPoint.toSystem(displaySystem)
@@ -2174,7 +2379,7 @@ private fun CrosshairConfirmBanner(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "中心准星",
+                    text = title,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -2219,7 +2424,7 @@ private fun CrosshairConfirmBanner(
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "确认落点",
+                    text = confirmText,
                     style = MaterialTheme.typography.labelMedium.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
                     color = leviorColors.ctaContent,
                     maxLines = 1,
@@ -2254,6 +2459,7 @@ private fun SearchPreviewAnchorCard(
     displaySystem: CoordinateSystem,
     onBackToSearch: () -> Unit,
     onDismiss: () -> Unit,
+    onRouteHere: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     val leviorColors = LocalLeviorColors.current
@@ -2346,7 +2552,7 @@ private fun SearchPreviewAnchorCard(
                     )
                     .border(1.dp, leviorColors.hairline, CircleShape)
                     .clickable(onClick = onBackToSearch)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -2355,11 +2561,36 @@ private fun SearchPreviewAnchorCard(
                     tint = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.size(16.dp),
                 )
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(3.dp))
                 Text(
-                    text = "返回搜索",
+                    text = "返回",
                     style = MaterialTheme.typography.titleSmall.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(leviorColors.accentSoft)
+                    .border(1.dp, leviorColors.accent.copy(alpha = 0.45f), CircleShape)
+                    .clickable(onClick = onRouteHere)
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AltRoute,
+                    contentDescription = null,
+                    tint = leviorColors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(3.dp))
+                Text(
+                    text = "路线",
+                    style = MaterialTheme.typography.titleSmall.copy(shadow = androidx.compose.ui.graphics.Shadow.None),
+                    color = leviorColors.accent,
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -2374,7 +2605,7 @@ private fun SearchPreviewAnchorCard(
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
-                Spacer(modifier = Modifier.width(5.dp))
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(
                     text = "设为落点",
                     style = MaterialTheme.typography.titleSmall,

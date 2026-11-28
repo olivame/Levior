@@ -47,6 +47,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+enum class RouteEndpointSlot(val label: String) {
+    START("起点"),
+    END("终点"),
+}
+
 data class MapUiState(
     val selectedPoint: GeoPoint = GeoPoint.DEFAULT_BEIJING,
     val selectedName: String = "北京市中心",
@@ -69,8 +74,15 @@ data class MapUiState(
     val plannedRoute: SimulatedRoute? = null,
     val routeProfile: RouteProfile = RouteProfile.WALK,
     val routeLoopMode: RouteLoopMode = RouteLoopMode.ONCE,
+    val routeStartPoint: GeoPoint? = null,
+    val routeStartName: String = "",
     val routeEndPoint: GeoPoint? = null,
     val routeEndName: String = "",
+    val activeRouteSearchSlot: RouteEndpointSlot? = null,
+    val routeSearchQuery: String = "",
+    val routeSearchResults: List<GeocodedPlace> = emptyList(),
+    val isRouteSearching: Boolean = false,
+    val routeMapPickSlot: RouteEndpointSlot? = null,
     val routePlayback: RoutePlaybackState? = null,
     val showPermissionSheet: Boolean = false,
     val showSearchKeySheet: Boolean = false,
@@ -101,6 +113,7 @@ class MapViewModel @Inject constructor(
     private val localState = MutableStateFlow(MapUiState())
     private val permissionHealth = MutableStateFlow(permissionChecker.inspect())
     private var searchJob: Job? = null
+    private var routeSearchJob: Job? = null
     private var reverseJob: Job? = null
     private var clipboardJob: Job? = null
     private var lastCheckedClipboardText: String? = null
@@ -217,6 +230,11 @@ class MapViewModel @Inject constructor(
 
     fun onConfirmCrosshairPick() {
         val target = localState.value.viewportCenter.toWgs84()
+        val routeSlot = localState.value.routeMapPickSlot
+        if (routeSlot != null) {
+            onConfirmRouteMapPick(target, routeSlot)
+            return
+        }
         localState.update {
             it.copy(
                 selectedPoint = target,
@@ -229,6 +247,17 @@ class MapViewModel @Inject constructor(
             locationController.teleport(target, "精准落点")
         }
         resolveAddressAsync(target)
+    }
+
+    fun onCancelCrosshairPick() {
+        val wasRoutePick = localState.value.routeMapPickSlot != null
+        localState.update {
+            it.copy(
+                isCrosshairPickMode = false,
+                routeMapPickSlot = null,
+                showRouteSheet = if (wasRoutePick) true else it.showRouteSheet,
+            )
+        }
     }
 
     fun onSearchFocusChanged(focused: Boolean) {
@@ -397,6 +426,34 @@ class MapViewModel @Inject constructor(
         }
     }
 
+    /**
+     * Jumps directly from a searched/previewed place on the main map into Route Planning
+     * with Start = current anchor and End = previewed place, then plans the road route immediately.
+     */
+    fun onRouteToPreviewPlace() {
+        val place = localState.value.previewPlace ?: return
+        val cur = localState.value
+        localState.update {
+            it.copy(
+                previewPlace = null,
+                searchQuery = "",
+                searchResults = emptyList(),
+                isSearchPanelOpen = false,
+                searchEmptyHint = false,
+                routeStartPoint = cur.selectedPoint.toWgs84(),
+                routeStartName = cur.selectedName,
+                routeEndPoint = place.point.toWgs84(),
+                routeEndName = place.name,
+                activeRouteSearchSlot = null,
+                routeSearchQuery = "",
+                routeSearchResults = emptyList(),
+                plannedRoute = null,
+                showRouteSheet = true,
+            )
+        }
+        onPlanRoute()
+    }
+
     fun onPickLibraryPoint(point: GeoPoint, name: String) {
         moveToPoint(point, name, "")
         resolveAddressAsync(point.toWgs84())
@@ -516,38 +573,201 @@ class MapViewModel @Inject constructor(
     }
 
     fun onShowRouteSheet(show: Boolean) {
+        val cur = localState.value
+        if (show) {
+            val startPt = cur.routeStartPoint ?: cur.selectedPoint.toWgs84()
+            val startNm = cur.routeStartName.ifBlank { cur.selectedName }
+            val defaultSlot = if (cur.routeEndPoint == null && cur.plannedRoute == null) RouteEndpointSlot.END else null
+            localState.update {
+                it.copy(
+                    showRouteSheet = true,
+                    showLayerPicker = false,
+                    isSearchPanelOpen = false,
+                    routeStartPoint = startPt,
+                    routeStartName = startNm,
+                    activeRouteSearchSlot = defaultSlot,
+                    routeSearchQuery = "",
+                    routeSearchResults = emptyList(),
+                    isRouteSearching = false,
+                )
+            }
+        } else {
+            routeSearchJob?.cancel()
+            localState.update {
+                it.copy(
+                    showRouteSheet = false,
+                    activeRouteSearchSlot = null,
+                    routeSearchQuery = "",
+                    routeSearchResults = emptyList(),
+                    isRouteSearching = false,
+                )
+            }
+        }
+    }
+
+    fun onSelectRouteSearchSlot(slot: RouteEndpointSlot?) {
+        routeSearchJob?.cancel()
         localState.update {
             it.copy(
-                showRouteSheet = show,
-                showLayerPicker = false,
+                activeRouteSearchSlot = slot,
+                routeSearchQuery = "",
+                routeSearchResults = emptyList(),
+                isRouteSearching = false,
+            )
+        }
+    }
+
+    fun onRouteSearchQueryChanged(query: String) {
+        localState.update { it.copy(routeSearchQuery = query) }
+        routeSearchJob?.cancel()
+        if (query.isBlank()) {
+            localState.update { it.copy(routeSearchResults = emptyList(), isRouteSearching = false) }
+            return
+        }
+        routeSearchJob = viewModelScope.launch {
+            delay(260)
+            executeRouteSearch(query, isFullSearch = false)
+        }
+    }
+
+    fun onRouteSearchSubmit() {
+        val q = localState.value.routeSearchQuery.trim()
+        if (q.isEmpty()) return
+        routeSearchJob?.cancel()
+        routeSearchJob = viewModelScope.launch {
+            executeRouteSearch(q, isFullSearch = true)
+        }
+    }
+
+    private suspend fun executeRouteSearch(query: String, isFullSearch: Boolean) {
+        localState.update { it.copy(isRouteSearching = true) }
+        val current = uiState.value
+        val auth = SearchAuthConfig(
+            amapWebKey = current.config.amapWebKey,
+            tiandituToken = current.config.tiandituToken,
+        )
+        val res = if (isFullSearch) {
+            geocodingService.search(query, current.viewportCenter, auth)
+        } else {
+            geocodingService.suggest(query, current.viewportCenter, auth)
+        }
+        localState.update {
+            it.copy(
+                isRouteSearching = false,
+                routeSearchResults = res.getOrDefault(emptyList()),
+            )
+        }
+    }
+
+    fun onPickRouteSearchPlace(place: GeocodedPlace) {
+        val slot = localState.value.activeRouteSearchSlot ?: RouteEndpointSlot.END
+        applyRouteEndpoint(slot, place.point.toWgs84(), place.name)
+    }
+
+    fun onPickRouteSavedPlace(place: SavedPlace) {
+        val slot = localState.value.activeRouteSearchSlot ?: RouteEndpointSlot.END
+        applyRouteEndpoint(slot, place.point.toWgs84(), place.name)
+    }
+
+    fun onUseCurrentAnchorForRouteSlot() {
+        val cur = localState.value
+        val slot = cur.activeRouteSearchSlot ?: RouteEndpointSlot.START
+        applyRouteEndpoint(slot, cur.selectedPoint.toWgs84(), cur.selectedName)
+    }
+
+    fun onStartRouteMapPick(slot: RouteEndpointSlot) {
+        routeSearchJob?.cancel()
+        localState.update {
+            it.copy(
+                showRouteSheet = false,
+                activeRouteSearchSlot = null,
+                routeMapPickSlot = slot,
+                isCrosshairPickMode = true,
                 isSearchPanelOpen = false,
+                showLayerPicker = false,
             )
         }
     }
 
-    fun onSetRouteEndFromViewport() {
-        val center = localState.value.viewportCenter.toWgs84()
+    private fun onConfirmRouteMapPick(target: GeoPoint, slot: RouteEndpointSlot) {
+        val fallbackLabel = "地图选点 (${target.formatTabular(4)})"
         localState.update {
             it.copy(
-                routeEndPoint = center,
-                routeEndName = "当前视野中心 (${center.formatTabular(4)})",
-                plannedRoute = null,
+                isCrosshairPickMode = false,
+                routeMapPickSlot = null,
+                showRouteSheet = true,
             )
+        }
+        applyRouteEndpoint(slot, target, fallbackLabel)
+        viewModelScope.launch {
+            val cfg = uiState.value.config
+            val auth = SearchAuthConfig(cfg.amapWebKey, cfg.tiandituToken)
+            val resolved = geocodingService.reverseGeocode(target, auth).getOrNull() ?: return@launch
+            if (resolved.name.isNotBlank()) {
+                localState.update { st ->
+                    when (slot) {
+                        RouteEndpointSlot.START -> if (st.routeStartPoint == target) st.copy(routeStartName = resolved.name) else st
+                        RouteEndpointSlot.END -> if (st.routeEndPoint == target) st.copy(routeEndName = resolved.name) else st
+                    }
+                }
+            }
         }
     }
 
-    fun onSetRouteEndFromSaved(place: SavedPlace) {
+    fun onSwapRouteEndpoints() {
+        val cur = localState.value
+        val sPt = cur.routeStartPoint ?: cur.selectedPoint.toWgs84()
+        val sNm = cur.routeStartName.ifBlank { cur.selectedName }
+        val ePt = cur.routeEndPoint ?: return
+        val eNm = cur.routeEndName
         localState.update {
             it.copy(
-                routeEndPoint = place.point.toWgs84(),
-                routeEndName = place.name,
+                routeStartPoint = ePt,
+                routeStartName = eNm,
+                routeEndPoint = sPt,
+                routeEndName = sNm,
                 plannedRoute = null,
             )
+        }
+        onPlanRoute()
+    }
+
+    private fun applyRouteEndpoint(slot: RouteEndpointSlot, point: GeoPoint, name: String) {
+        routeSearchJob?.cancel()
+        localState.update { st ->
+            when (slot) {
+                RouteEndpointSlot.START -> st.copy(
+                    routeStartPoint = point,
+                    routeStartName = name,
+                    activeRouteSearchSlot = if (st.routeEndPoint == null) RouteEndpointSlot.END else null,
+                    routeSearchQuery = "",
+                    routeSearchResults = emptyList(),
+                    isRouteSearching = false,
+                    plannedRoute = null,
+                )
+                RouteEndpointSlot.END -> st.copy(
+                    routeEndPoint = point,
+                    routeEndName = name,
+                    activeRouteSearchSlot = null,
+                    routeSearchQuery = "",
+                    routeSearchResults = emptyList(),
+                    isRouteSearching = false,
+                    plannedRoute = null,
+                )
+            }
+        }
+        val updated = localState.value
+        if (updated.routeStartPoint != null && updated.routeEndPoint != null) {
+            onPlanRoute()
         }
     }
 
     fun onSelectRouteProfile(profile: RouteProfile) {
-        localState.update { it.copy(routeProfile = profile) }
+        localState.update { it.copy(routeProfile = profile, plannedRoute = null) }
+        val cur = localState.value
+        if (cur.routeStartPoint != null && cur.routeEndPoint != null) {
+            onPlanRoute()
+        }
     }
 
     fun onSelectRouteLoopMode(mode: RouteLoopMode) {
@@ -559,9 +779,11 @@ class MapViewModel @Inject constructor(
 
     fun onPlanRoute() {
         val state = uiState.value
+        val start = state.routeStartPoint ?: state.selectedPoint.toWgs84()
+        val startName = state.routeStartName.ifBlank { state.selectedName }
         val end = state.routeEndPoint
         if (end == null) {
-            localState.update { it.copy(snackbarMessage = "请先选择终点（可用当前视野中心或收藏点）") }
+            localState.update { it.copy(snackbarMessage = "请先搜索或选定终点") }
             return
         }
         viewModelScope.launch {
@@ -570,9 +792,9 @@ class MapViewModel @Inject constructor(
                 amapWebKey = state.config.amapWebKey,
                 tiandituToken = state.config.tiandituToken,
             )
-            val routeName = "${state.selectedName} → ${state.routeEndName.substringBefore(" (")}"
+            val routeName = "${startName.substringBefore(" (")} → ${state.routeEndName.substringBefore(" (")}"
             val result = geocodingService.planRoute(
-                start = state.selectedPoint,
+                start = start,
                 end = end,
                 profile = state.routeProfile,
                 auth = auth,
@@ -663,8 +885,11 @@ class MapViewModel @Inject constructor(
         localState.update {
             it.copy(
                 plannedRoute = parsed,
+                routeStartPoint = startPt,
+                routeStartName = "${parsed.name} 起点",
                 routeEndPoint = parsed.waypoints.last(),
-                routeEndName = parsed.name,
+                routeEndName = "${parsed.name} 终点",
+                activeRouteSearchSlot = null,
                 selectedPoint = startPt,
                 selectedName = parsed.name,
                 snackbarMessage = "已导入 GPX「${parsed.name}」（${parsed.waypoints.size} 点 · ${formatDistanceText(parsed.totalDistanceMeters)}）",
