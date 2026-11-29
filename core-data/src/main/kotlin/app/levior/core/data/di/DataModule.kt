@@ -5,9 +5,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
-import app.levior.core.data.db.LeviorDatabase
 import app.levior.core.data.db.HistoryDao
+import app.levior.core.data.db.LeviorDatabase
 import app.levior.core.data.db.SavedPlaceDao
+import app.levior.core.data.db.SavedRouteDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -28,11 +29,16 @@ object DataModule {
             context,
             LeviorDatabase::class.java,
             "levior.db",
-        ).build()
+        )
+            .addMigrations(LeviorDatabase.MIGRATION_1_2)
+            .build()
     }
 
     @Provides
     fun provideSavedPlaceDao(db: LeviorDatabase): SavedPlaceDao = db.savedPlaceDao()
+
+    @Provides
+    fun provideSavedRouteDao(db: LeviorDatabase): SavedRouteDao = db.savedRouteDao()
 
     @Provides
     fun provideHistoryDao(db: LeviorDatabase): HistoryDao = db.historyDao()

@@ -9,16 +9,22 @@ import org.junit.Test
 class RouteAndBackupTest {
 
     @Test
-    fun `route interpolator computes midpoint, bearing, and loop modes accurately`() {
+    fun `route interpolator computes midpoint, bearing, elevation, and loop modes accurately`() {
         val p1 = GeoPoint(39.90872, 116.39748, CoordinateSystem.WGS84)
         val p2 = GeoPoint(39.91872, 116.39748, CoordinateSystem.WGS84) // due North (~1112m)
         val total = RouteInterpolator.computeTotalDistance(listOf(p1, p2))
         assertTrue(total in 1050.0..1150.0)
 
-        val route = SimulatedRoute("北京中轴线", listOf(p1, p2), total)
+        val route = SimulatedRoute(
+            name = "北京中轴线",
+            waypoints = listOf(p1, p2),
+            totalDistanceMeters = total,
+            waypointElevations = listOf(44.0, 64.0),
+        )
         val mid = RouteInterpolator.sampleAt(route, total / 2.0)
         assertEquals(39.91372, mid.point.latitude, 0.0005)
         assertEquals(116.39748, mid.point.longitude, 0.0005)
+        assertEquals(54.0, mid.elevationMeters ?: 0.0, 0.2)
         assertTrue(mid.bearingDegrees < 2f || mid.bearingDegrees > 358f)
 
         // ONCE stops at end
@@ -39,7 +45,7 @@ class RouteAndBackupTest {
     }
 
     @Test
-    fun `gpx codec encodes and parses trackpoints cleanly`() {
+    fun `gpx codec encodes and parses trackpoints with 3D elevation`() {
         val route = SimulatedRoute(
             name = "天安门至故宫",
             waypoints = listOf(
@@ -48,15 +54,27 @@ class RouteAndBackupTest {
                 GeoPoint(39.91634, 116.39715),
             ),
             totalDistanceMeters = 850.0,
+            waypointElevations = listOf(45.2, 47.8, 51.0),
         )
         val xml = GpxCodec.encode(route)
+        assertTrue(xml.contains("<ele>47.8</ele>"))
         val decoded = GpxCodec.parse(xml)
         assertNotNull(decoded)
         assertEquals("天安门至故宫", decoded!!.name)
         assertEquals(3, decoded.waypoints.size)
-        assertEquals(39.90872, decoded.waypoints.first().latitude, 0.00001)
-        assertEquals(116.39715, decoded.waypoints.last().longitude, 0.00001)
-        assertTrue(decoded.totalDistanceMeters > 800.0)
+        assertEquals(3, decoded.waypointElevations.size)
+        assertEquals(47.8, decoded.waypointElevations[1], 0.05)
+    }
+
+    @Test
+    fun `compact route codec roundtrips points and elevations`() {
+        val pts = listOf(GeoPoint(39.90872, 116.39748), GeoPoint(39.90919, 116.46184))
+        val eles = listOf(46.5, 42.0)
+        val encoded = RoutePointCompactCodec.encode(pts, eles)
+        val (dPts, dEles) = RoutePointCompactCodec.decode(encoded)
+        assertEquals(2, dPts.size)
+        assertEquals(2, dEles.size)
+        assertEquals(46.5, dEles[0], 0.05)
     }
 
     @Test

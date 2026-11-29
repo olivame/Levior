@@ -21,12 +21,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -53,9 +55,11 @@ import app.levior.core.model.CoordinateSystem
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.HistoryEntry
 import app.levior.core.model.SavedPlace
+import app.levior.core.model.SavedRoute
 
 enum class LibraryTab(val label: String) {
     FAVORITES("收藏"),
+    ROUTES("路线"),
     HISTORY("最近"),
 }
 
@@ -64,12 +68,19 @@ fun LibraryPanelContent(
     selectedTab: LibraryTab,
     onSelectTab: (LibraryTab) -> Unit,
     savedPlaces: List<SavedPlace>,
+    savedRoutes: List<SavedRoute> = emptyList(),
     historyEntries: List<HistoryEntry>,
     displaySystem: CoordinateSystem,
     onPickPoint: (GeoPoint, String) -> Unit,
     onTogglePin: (SavedPlace) -> Unit,
     onRenamePlace: (Long, String, String) -> Unit,
     onDeletePlace: (Long) -> Unit,
+    onPickRoute: (SavedRoute) -> Unit = {},
+    onStartSavedRoute: (SavedRoute) -> Unit = {},
+    onToggleRoutePin: (SavedRoute) -> Unit = {},
+    onRenameRoute: (Long, String, String) -> Unit = { _, _, _ -> },
+    onExportSavedRouteGpx: (SavedRoute) -> Unit = {},
+    onDeleteRoute: (Long) -> Unit = {},
     onDeleteHistory: (Long) -> Unit,
     onClearHistory: () -> Unit,
     onImportFavoritesJson: () -> Unit = {},
@@ -78,17 +89,27 @@ fun LibraryPanelContent(
 ) {
     val leviorColors = LocalLeviorColors.current
     var editingPlace by remember { mutableStateOf<SavedPlace?>(null) }
-    var selectedGroup by remember { mutableStateOf<String?>(null) }
-    val groups = remember(savedPlaces) {
+    var editingRoute by remember { mutableStateOf<SavedRoute?>(null) }
+    var selectedPlaceGroup by remember { mutableStateOf<String?>(null) }
+    var selectedRouteGroup by remember { mutableStateOf<String?>(null) }
+
+    val placeGroups = remember(savedPlaces) {
         savedPlaces.map { it.groupName.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
     }
-    val filteredPlaces = remember(savedPlaces, selectedGroup) {
-        if (selectedGroup == null || selectedGroup !in groups) savedPlaces
-        else savedPlaces.filter { it.groupName.trim() == selectedGroup }
+    val filteredPlaces = remember(savedPlaces, selectedPlaceGroup) {
+        if (selectedPlaceGroup == null || selectedPlaceGroup !in placeGroups) savedPlaces
+        else savedPlaces.filter { it.groupName.trim() == selectedPlaceGroup }
+    }
+
+    val routeGroups = remember(savedRoutes) {
+        savedRoutes.map { it.groupName.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+    }
+    val filteredRoutes = remember(savedRoutes, selectedRouteGroup) {
+        if (selectedRouteGroup == null || selectedRouteGroup !in routeGroups) savedRoutes
+        else savedRoutes.filter { it.groupName.trim() == selectedRouteGroup }
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // Compact equal-width segmented switcher tailored for half-screen sidebar width
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -171,27 +192,21 @@ fun LibraryPanelContent(
             }
         }
 
-        if (selectedTab == LibraryTab.FAVORITES && groups.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                GroupFilterChip(
-                    label = "全部 (${savedPlaces.size})",
-                    selected = selectedGroup == null || selectedGroup !in groups,
-                    onClick = { selectedGroup = null },
-                )
-                groups.forEach { group ->
-                    GroupFilterChip(
-                        label = group,
-                        selected = selectedGroup == group,
-                        onClick = { selectedGroup = if (selectedGroup == group) null else group },
-                    )
-                }
-            }
+        if (selectedTab == LibraryTab.FAVORITES && placeGroups.isNotEmpty()) {
+            GroupChipRow(
+                totalCount = savedPlaces.size,
+                groups = placeGroups,
+                selectedGroup = selectedPlaceGroup,
+                onSelectGroup = { selectedPlaceGroup = it },
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+        } else if (selectedTab == LibraryTab.ROUTES && routeGroups.isNotEmpty()) {
+            GroupChipRow(
+                totalCount = savedRoutes.size,
+                groups = routeGroups,
+                selectedGroup = selectedRouteGroup,
+                onSelectGroup = { selectedRouteGroup = it },
+            )
             Spacer(modifier = Modifier.height(4.dp))
         }
 
@@ -218,6 +233,35 @@ fun LibraryPanelContent(
                                 onTogglePin = { onTogglePin(place) },
                                 onEdit = { editingPlace = place },
                                 onDelete = { onDeletePlace(place.id) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            LibraryTab.ROUTES -> {
+                if (filteredRoutes.isEmpty()) {
+                    EmptyLibraryState(
+                        icon = Icons.AutoMirrored.Rounded.AltRoute,
+                        title = "暂无收藏路线",
+                        subtitle = "规划路线或导入 GPX 后点「收藏路线」即可保存",
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filteredRoutes, key = { it.id }) { item ->
+                            SavedRouteRow(
+                                item = item,
+                                onClick = { onPickRoute(item) },
+                                onStart = { onStartSavedRoute(item) },
+                                onTogglePin = { onToggleRoutePin(item) },
+                                onEdit = { editingRoute = item },
+                                onExportGpx = { onExportSavedRouteGpx(item) },
+                                onDelete = { onDeleteRoute(item.id) },
                             )
                         }
                     }
@@ -253,7 +297,8 @@ fun LibraryPanelContent(
     }
 
     editingPlace?.let { target ->
-        RenamePlaceDialog(
+        RenameMetadataDialog(
+            dialogTitle = "编辑收藏点",
             initialName = target.name,
             initialGroup = target.groupName,
             onDismiss = { editingPlace = null },
@@ -262,6 +307,48 @@ fun LibraryPanelContent(
                 editingPlace = null
             },
         )
+    }
+
+    editingRoute?.let { target ->
+        RenameMetadataDialog(
+            dialogTitle = "编辑收藏路线",
+            initialName = target.name,
+            initialGroup = target.groupName,
+            onDismiss = { editingRoute = null },
+            onConfirm = { newName, newGroup ->
+                onRenameRoute(target.id, newName, newGroup)
+                editingRoute = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun GroupChipRow(
+    totalCount: Int,
+    groups: List<String>,
+    selectedGroup: String?,
+    onSelectGroup: (String?) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        GroupFilterChip(
+            label = "全部 ($totalCount)",
+            selected = selectedGroup == null || selectedGroup !in groups,
+            onClick = { onSelectGroup(null) },
+        )
+        groups.forEach { group ->
+            GroupFilterChip(
+                label = group,
+                selected = selectedGroup == group,
+                onClick = { onSelectGroup(if (selectedGroup == group) null else group) },
+            )
+        }
     }
 }
 
@@ -401,6 +488,136 @@ private fun SavedPlaceRow(
 }
 
 @Composable
+private fun SavedRouteRow(
+    item: SavedRoute,
+    onClick: () -> Unit,
+    onStart: () -> Unit,
+    onTogglePin: () -> Unit,
+    onEdit: () -> Unit,
+    onExportGpx: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val leviorColors = LocalLeviorColors.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    val km = item.route.totalDistanceMeters / 1000.0
+    val distText = if (item.route.totalDistanceMeters < 1000.0) {
+        "${item.route.totalDistanceMeters.toInt()} m"
+    } else {
+        "${"%.2f".format(km)} km"
+    }
+    val subText = buildString {
+        if (item.groupName.isNotBlank()) {
+            append(item.groupName)
+            append(" · ")
+        }
+        append(distText)
+        append(" · ")
+        append("${item.route.waypoints.size} 点")
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                MaterialTheme.colorScheme.surfaceVariant.copy(
+                    alpha = when {
+                        !leviorColors.isGlassHud -> 0.92f
+                        leviorColors.isDark -> 0.10f
+                        else -> 0.14f
+                    }
+                )
+            )
+            .border(1.dp, leviorColors.hairline, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (item.pinned) {
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = "已置顶",
+                        tint = leviorColors.accent,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subText,
+                style = MaterialTheme.typography.bodySmall,
+                color = leviorColors.secondaryText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        IconButton(onClick = onStart, modifier = Modifier.size(28.dp)) {
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "直接启动路线",
+                tint = leviorColors.accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        Box {
+            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "更多操作",
+                    tint = leviorColors.secondaryText,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text(if (item.pinned) "取消置顶" else "置顶") },
+                    onClick = {
+                        menuExpanded = false
+                        onTogglePin()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("重命名 / 分组") },
+                    onClick = {
+                        menuExpanded = false
+                        onEdit()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("导出 GPX") },
+                    onClick = {
+                        menuExpanded = false
+                        onExportGpx()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("删除") },
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun HistoryEntryRow(
     entry: HistoryEntry,
     displaySystem: CoordinateSystem,
@@ -489,7 +706,8 @@ private fun EmptyLibraryState(
 }
 
 @Composable
-private fun RenamePlaceDialog(
+private fun RenameMetadataDialog(
+    dialogTitle: String,
     initialName: String,
     initialGroup: String,
     onDismiss: () -> Unit,
@@ -500,7 +718,7 @@ private fun RenamePlaceDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("编辑收藏") },
+        title = { Text(dialogTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(

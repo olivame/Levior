@@ -20,58 +20,95 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Multi-source road route planner:
- * 1. AMap Direction API (100% Mainland China direct, GCJ-02 -> WGS-84) when user configured AMap Web Key.
- * 2. Free OSRM public routing server (foot / bike / driving, WGS-84).
- * 3. Offline straight-line segmented fallback so route simulation always succeeds even without network.
+ * Multi-stop (2..20 stops) road & freehand route planner:
+ * 1. RouteProfile.DIRECT -> smooth segmented polyline across all user stops.
+ * 2. AMap Direction API (100% Mainland China direct, GCJ-02 -> WGS-84) per leg when AMap Web Key is set.
+ * 3. Free OSRM public routing server (supports N stops in a single HTTP request).
+ * 4. Offline straight-line segmented fallback.
+ * Automatically enriches the planned route with real-world DEM elevations when reachable.
  */
 internal class RoutePlanner(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .build(),
+    private val elevationClient: ElevationAndUpdateClient = ElevationAndUpdateClient(client),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun plan(
-        start: GeoPoint,
-        end: GeoPoint,
+        stops: List<GeoPoint>,
         profile: RouteProfile,
         auth: SearchAuthConfig,
         routeName: String,
     ): SimulatedRoute {
-        val startWgs = start.toWgs84()
-        val endWgs = end.toWgs84()
+        val cleanStops = stops.map { it.toWgs84() }.filter { it.isValid }
+        require(cleanStops.size >= 2) { "At least 2 valid stops required" }
 
-        if (auth.amapWebKey.isNotBlank()) {
-            runCatching { planWithAmap(startWgs, endWgs, profile, auth.amapWebKey, routeName) }
-                .getOrNull()
-                ?.takeIf { it.isPlayable }
-                ?.let { return it }
+        val rawRoute = when {
+            profile == RouteProfile.DIRECT -> buildDirectMultiStop(cleanStops, routeName, source = "自由折线")
+            else -> {
+                val fromAmap = if (auth.amapWebKey.isNotBlank()) {
+                    runCatching { planMultiStopWithAmap(cleanStops, profile, auth.amapWebKey, routeName) }
+                        .getOrNull()
+                        ?.takeIf { it.isPlayable }
+                } else {
+                    null
+                }
+                fromAmap
+                    ?: runCatching { planMultiStopWithOsrm(cleanStops, profile, routeName) }
+                        .getOrNull()
+                        ?.takeIf { it.isPlayable }
+                    ?: buildDirectMultiStop(cleanStops, routeName, source = "直线插值")
+            }
         }
 
-        runCatching { planWithOsrm(startWgs, endWgs, profile, routeName) }
-            .getOrNull()
-            ?.takeIf { it.isPlayable }
-            ?.let { return it }
-
-        return buildInterpolatedFallback(startWgs, endWgs, routeName)
+        val elevations = runCatching { elevationClient.enrichRouteElevations(rawRoute.waypoints) }
+            .getOrDefault(emptyList())
+        return if (elevations.size == rawRoute.waypoints.size) {
+            rawRoute.copy(waypointElevations = elevations)
+        } else {
+            rawRoute
+        }
     }
 
-    private fun planWithAmap(
-        startWgs: GeoPoint,
-        endWgs: GeoPoint,
+    private fun planMultiStopWithAmap(
+        stopsWgs: List<GeoPoint>,
         profile: RouteProfile,
         apiKey: String,
         routeName: String,
     ): SimulatedRoute? {
+        val combined = ArrayList<GeoPoint>()
+        for (i in 0 until stopsWgs.lastIndex) {
+            val legPts = fetchAmapLeg(stopsWgs[i], stopsWgs[i + 1], profile, apiKey) ?: return null
+            for (pt in legPts) {
+                if (combined.isEmpty() || CoordinateConverter.distanceMeters(combined.last(), pt) >= 0.8) {
+                    combined.add(pt)
+                }
+            }
+        }
+        if (combined.size < 2) return null
+        return SimulatedRoute(
+            name = routeName,
+            waypoints = combined,
+            totalDistanceMeters = RouteInterpolator.computeTotalDistance(combined),
+            source = "高德${profile.label}路线",
+        )
+    }
+
+    private fun fetchAmapLeg(
+        startWgs: GeoPoint,
+        endWgs: GeoPoint,
+        profile: RouteProfile,
+        apiKey: String,
+    ): List<GeoPoint>? {
         val orig = startWgs.toGcj02()
         val dest = endWgs.toGcj02()
         val origParam = String.format(Locale.US, "%.6f,%.6f", orig.longitude, orig.latitude)
         val destParam = String.format(Locale.US, "%.6f,%.6f", dest.longitude, dest.latitude)
 
         val endpoint = when (profile) {
-            RouteProfile.WALK -> "https://restapi.amap.com/v3/direction/walking"
+            RouteProfile.WALK, RouteProfile.DIRECT -> "https://restapi.amap.com/v3/direction/walking"
             RouteProfile.CYCLE -> "https://restapi.amap.com/v4/direction/bicycling"
             RouteProfile.DRIVE -> "https://restapi.amap.com/v3/direction/driving"
         }
@@ -82,8 +119,7 @@ internal class RoutePlanner(
             .addQueryParameter("destination", destParam)
             .build()
 
-        val req = Request.Builder().url(url).build()
-        val body = client.newCall(req).execute().use { resp ->
+        val body = client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) return null
             resp.body?.string() ?: return null
         }
@@ -95,9 +131,8 @@ internal class RoutePlanner(
             root["route"]?.jsonObject?.get("paths")?.jsonArray
         } ?: return null
 
-        val firstPath = paths.firstOrNull()?.jsonObject ?: return null
-        val steps = firstPath["steps"]?.jsonArray ?: return null
-        val pts = mutableListOf<GeoPoint>()
+        val steps = paths.firstOrNull()?.jsonObject?.get("steps")?.jsonArray ?: return null
+        val pts = ArrayList<GeoPoint>()
         for (stepEl in steps) {
             val polyline = stepEl.jsonObject["polyline"]?.jsonPrimitive?.contentOrNull ?: continue
             polyline.split(";").forEach { pair ->
@@ -114,29 +149,17 @@ internal class RoutePlanner(
                 }
             }
         }
-        if (pts.size < 2) return null
-        return SimulatedRoute(
-            name = routeName,
-            waypoints = pts,
-            totalDistanceMeters = RouteInterpolator.computeTotalDistance(pts),
-            source = "高德${profile.label}路线",
-        )
+        return pts.takeIf { it.size >= 2 }
     }
 
-    private fun planWithOsrm(
-        startWgs: GeoPoint,
-        endWgs: GeoPoint,
+    private fun planMultiStopWithOsrm(
+        stopsWgs: List<GeoPoint>,
         profile: RouteProfile,
         routeName: String,
     ): SimulatedRoute? {
-        val coords = String.format(
-            Locale.US,
-            "%.6f,%.6f;%.6f,%.6f",
-            startWgs.longitude,
-            startWgs.latitude,
-            endWgs.longitude,
-            endWgs.latitude,
-        )
+        val coords = stopsWgs.joinToString(";") { pt ->
+            String.format(Locale.US, "%.6f,%.6f", pt.longitude, pt.latitude)
+        }
         val url = "https://router.project-osrm.org/route/v1/${profile.osrmProfile}/$coords"
             .toHttpUrl()
             .newBuilder()
@@ -146,7 +169,7 @@ internal class RoutePlanner(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "Levior/1.1 (Android)")
+            .header("User-Agent", "Levior/1.2 (Android)")
             .build()
 
         val body = client.newCall(req).execute().use { resp ->
@@ -155,13 +178,13 @@ internal class RoutePlanner(
         }
 
         val root = json.parseToJsonElement(body).jsonObject
-        val routes = root["routes"]?.jsonArray ?: return null
-        val coordsArr = routes.firstOrNull()
+        val coordsArr = root["routes"]?.jsonArray
+            ?.firstOrNull()
             ?.jsonObject?.get("geometry")
             ?.jsonObject?.get("coordinates")
             ?.jsonArray ?: return null
 
-        val pts = mutableListOf<GeoPoint>()
+        val pts = ArrayList<GeoPoint>()
         for (coordEl in coordsArr) {
             val pair = coordEl.jsonArray
             if (pair.size >= 2) {
@@ -184,26 +207,34 @@ internal class RoutePlanner(
         )
     }
 
-    private fun buildInterpolatedFallback(
-        startWgs: GeoPoint,
-        endWgs: GeoPoint,
+    private fun buildDirectMultiStop(
+        stopsWgs: List<GeoPoint>,
         routeName: String,
+        source: String,
     ): SimulatedRoute {
-        val dist = CoordinateConverter.distanceMeters(startWgs, endWgs)
-        val segments = (dist / 25.0).toInt().coerceIn(2, 80)
-        val pts = (0..segments).map { idx ->
-            val t = idx.toDouble() / segments.toDouble()
-            GeoPoint(
-                latitude = startWgs.latitude + (endWgs.latitude - startWgs.latitude) * t,
-                longitude = startWgs.longitude + (endWgs.longitude - startWgs.longitude) * t,
-                system = CoordinateSystem.WGS84,
-            )
+        val pts = ArrayList<GeoPoint>()
+        for (i in 0 until stopsWgs.lastIndex) {
+            val a = stopsWgs[i]
+            val b = stopsWgs[i + 1]
+            val dist = CoordinateConverter.distanceMeters(a, b)
+            val segments = (dist / 25.0).toInt().coerceIn(1, 60)
+            val endIdx = if (i == stopsWgs.lastIndex - 1) segments else segments - 1
+            for (idx in 0..endIdx) {
+                val t = idx.toDouble() / segments.toDouble()
+                pts.add(
+                    GeoPoint(
+                        latitude = a.latitude + (b.latitude - a.latitude) * t,
+                        longitude = a.longitude + (b.longitude - a.longitude) * t,
+                        system = CoordinateSystem.WGS84,
+                    )
+                )
+            }
         }
         return SimulatedRoute(
             name = routeName,
             waypoints = pts,
             totalDistanceMeters = RouteInterpolator.computeTotalDistance(pts),
-            source = "直线插值",
+            source = source,
         )
     }
 }

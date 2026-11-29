@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -77,6 +78,7 @@ fun SettingsScreen(
 ) {
     val config by viewModel.config.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val leviorColors = LocalLeviorColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -528,13 +530,36 @@ fun SettingsScreen(
                             onValueChange = viewModel::setAccuracy,
                         )
 
-                        NumericSliderRow(
-                            label = "海拔高度",
-                            valueText = "${config.altitudeMeters.roundToInt()} m",
-                            value = config.altitudeMeters.toFloat(),
-                            range = 0f..1500f,
-                            onValueChange = { viewModel.setAltitude(it.toDouble()) },
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("自动匹配当地真实海拔", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "选点与路线规划时自动查询真实地形高程（当前 ${config.altitudeMeters.roundToInt()} m）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = leviorColors.secondaryText,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = config.autoAltitudeEnabled,
+                                onCheckedChange = viewModel::setAutoAltitudeEnabled,
+                                colors = SwitchDefaults.colors(checkedTrackColor = leviorColors.accent),
+                            )
+                        }
+
+                        if (!config.autoAltitudeEnabled) {
+                            NumericSliderRow(
+                                label = "手动海拔高度",
+                                valueText = "${config.altitudeMeters.roundToInt()} m",
+                                value = config.altitudeMeters.toFloat(),
+                                range = 0f..4500f,
+                                onValueChange = { viewModel.setAltitude(it.toDouble()) },
+                            )
+                        }
 
                         NumericSliderRow(
                             label = "刷新间隔",
@@ -633,35 +658,146 @@ fun SettingsScreen(
                 SettingsSectionHeader("关于")
                 Spacer(modifier = Modifier.height(8.dp))
                 LeviorHairlineCard {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val appVersion = remember(context) {
+                        runCatching {
+                            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                        }.getOrNull().orEmpty().ifBlank { "1.2.0" }
+                    }
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val appVersion = remember(context) {
-                                runCatching {
-                                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                                }.getOrNull().orEmpty().ifBlank { "1.0.1" }
+                            Column {
+                                Text("悬锚 · Levior", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "v$appVersion",
+                                    style = LeviorTypography.CoordinateMono,
+                                    color = leviorColors.secondaryText,
+                                )
                             }
-                            Text("悬锚 · Levior", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                text = "v$appVersion",
-                                style = LeviorTypography.CoordinateMono,
-                                color = leviorColors.secondaryText,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(leviorColors.accentSoft)
+                                    .border(1.dp, leviorColors.accent.copy(alpha = 0.4f), CircleShape)
+                                    .clickable(enabled = updateState !is UpdateCheckUiState.Checking) {
+                                        viewModel.checkForUpdates(appVersion)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (updateState is UpdateCheckUiState.Checking) "检查中..." else "检查更新",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = leviorColors.accent,
+                                )
+                            }
                         }
+
+                        when (val st = updateState) {
+                            UpdateCheckUiState.Idle, UpdateCheckUiState.Checking -> Unit
+                            is UpdateCheckUiState.Error -> {
+                                Text(
+                                    text = st.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            is UpdateCheckUiState.Success -> {
+                                val info = st.info
+                                if (info.hasUpdate) {
+                                    val sizeText = if (info.assetSizeBytes > 0) {
+                                        " · ${"%.1f".format(info.assetSizeBytes / 1_048_576.0)} MB"
+                                    } else ""
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(leviorColors.accentSoft.copy(alpha = 0.65f))
+                                            .border(1.dp, leviorColors.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "发现新版本 ${info.latestTag}$sizeText",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = leviorColors.accent,
+                                        )
+                                        if (info.assetName.isNotBlank()) {
+                                            Text(
+                                                text = "已自动匹配当前设备架构包：${info.assetName}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = leviorColors.secondaryText,
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            android.content.Intent(
+                                                                android.content.Intent.ACTION_VIEW,
+                                                                android.net.Uri.parse(info.downloadUrl),
+                                                            )
+                                                        )
+                                                    }
+                                                },
+                                            ) {
+                                                Text("下载安装包", color = leviorColors.accent)
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        context.startActivity(
+                                                            android.content.Intent(
+                                                                android.content.Intent.ACTION_VIEW,
+                                                                android.net.Uri.parse(info.releasePageUrl),
+                                                            )
+                                                        )
+                                                    }
+                                                },
+                                            ) {
+                                                Text("查看更新日志", color = leviorColors.secondaryText)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "当前已是最新版本（${info.latestTag}）",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = leviorColors.accent,
+                                    )
+                                }
+                            }
+                        }
+
                         Text(
-                            text = "轻盈、精准的位置与空间模拟工具。",
+                            text = "轻盈、精准的位置与路线模拟工具。支持通过 Obtainium 订阅仓库自动追更。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = leviorColors.secondaryText,
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "开源许可：AGPL-3.0 · 本软件仅用于应用开发测试与合法个人用途。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = leviorColors.secondaryText.copy(alpha = 0.85f),
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "开源许可：AGPL-3.0",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = leviorColors.secondaryText.copy(alpha = 0.85f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    val repoUrl = "https://github.com/olivame/Levior"
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("Levior GitHub", repoUrl))
+                                    scope.launch { snackbarHostState.showSnackbar("已复制仓库地址（可直接导入 Obtainium）") }
+                                },
+                            ) {
+                                Text("复制仓库地址", color = leviorColors.accent)
+                            }
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(32.dp))

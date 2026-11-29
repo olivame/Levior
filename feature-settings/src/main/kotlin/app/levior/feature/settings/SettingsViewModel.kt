@@ -1,6 +1,7 @@
 package app.levior.feature.settings
 
 import android.content.Intent
+import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.levior.core.data.prefs.LeviorPreferencesRepository
@@ -8,6 +9,7 @@ import app.levior.core.location.LocationEngineController
 import app.levior.core.location.PermissionPreflightChecker
 import app.levior.core.map.GeocodingService
 import app.levior.core.map.KeyValidationResult
+import app.levior.core.model.AppReleaseInfo
 import app.levior.core.model.CoordinateSystem
 import app.levior.core.model.JoystickStyle
 import app.levior.core.model.MapStylePreset
@@ -22,6 +24,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+sealed interface UpdateCheckUiState {
+    data object Idle : UpdateCheckUiState
+    data object Checking : UpdateCheckUiState
+    data class Success(val info: AppReleaseInfo) : UpdateCheckUiState
+    data class Error(val message: String) : UpdateCheckUiState
+}
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
@@ -39,6 +48,9 @@ class SettingsViewModel @Inject constructor(
 
     private val _permissionHealth = MutableStateFlow(permissionChecker.inspect())
     val permissionHealth: StateFlow<PermissionHealth> = _permissionHealth.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
+    val updateState: StateFlow<UpdateCheckUiState> = _updateState.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -62,6 +74,10 @@ class SettingsViewModel @Inject constructor(
 
     fun setAutomationApiEnabled(enabled: Boolean) = viewModelScope.launch {
         preferences.setAutomationApiEnabled(enabled)
+    }
+
+    fun setAutoAltitudeEnabled(enabled: Boolean) = viewModelScope.launch {
+        preferences.setAutoAltitudeEnabled(enabled)
     }
 
     fun setDriftEnabled(enabled: Boolean) = viewModelScope.launch {
@@ -123,6 +139,19 @@ class SettingsViewModel @Inject constructor(
 
     fun setSpeed(mode: MotionMode, speedMps: Double) = viewModelScope.launch {
         preferences.setSpeed(mode, speedMps)
+    }
+
+    fun checkForUpdates(currentVersion: String) {
+        if (_updateState.value is UpdateCheckUiState.Checking) return
+        _updateState.value = UpdateCheckUiState.Checking
+        val preferredAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().ifBlank { "arm64-v8a" }
+        viewModelScope.launch {
+            val res = geocodingService.checkLatestRelease(currentVersion, preferredAbi)
+            _updateState.value = res.fold(
+                onSuccess = { UpdateCheckUiState.Success(it) },
+                onFailure = { UpdateCheckUiState.Error("无法连接 GitHub Releases，请检查网络后重试") },
+            )
+        }
     }
 
     fun developerOptionsIntent(): Intent = permissionChecker.createDeveloperOptionsIntent()

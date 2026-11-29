@@ -27,10 +27,13 @@ import app.levior.core.model.MockConfig
 import app.levior.core.model.MockSessionState
 import app.levior.core.model.PermissionHealth
 import app.levior.core.model.PlaceBackupCodec
+import app.levior.core.model.RouteInterpolator
 import app.levior.core.model.RouteLoopMode
 import app.levior.core.model.RoutePlaybackState
 import app.levior.core.model.RouteProfile
+import app.levior.core.model.RouteStop
 import app.levior.core.model.SavedPlace
+import app.levior.core.model.SavedRoute
 import app.levior.core.model.SimulatedRoute
 import app.levior.feature.joystick.JoystickOverlayService
 import app.levior.feature.library.LibraryTab
@@ -46,11 +49,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
-
-enum class RouteEndpointSlot(val label: String) {
-    START("起点"),
-    END("终点"),
-}
 
 data class MapUiState(
     val selectedPoint: GeoPoint = GeoPoint.DEFAULT_BEIJING,
@@ -74,15 +72,14 @@ data class MapUiState(
     val plannedRoute: SimulatedRoute? = null,
     val routeProfile: RouteProfile = RouteProfile.WALK,
     val routeLoopMode: RouteLoopMode = RouteLoopMode.ONCE,
-    val routeStartPoint: GeoPoint? = null,
-    val routeStartName: String = "",
-    val routeEndPoint: GeoPoint? = null,
-    val routeEndName: String = "",
-    val activeRouteSearchSlot: RouteEndpointSlot? = null,
+    val routeStops: List<RouteStop> = emptyList(),
+    val activeRouteStopIndex: Int? = null,
     val routeSearchQuery: String = "",
     val routeSearchResults: List<GeocodedPlace> = emptyList(),
     val isRouteSearching: Boolean = false,
-    val routeMapPickSlot: RouteEndpointSlot? = null,
+    val routeMapPickStopIndex: Int? = null,
+    val isMultiPointDrawMode: Boolean = false,
+    val drawnRoutePoints: List<GeoPoint> = emptyList(),
     val routePlayback: RoutePlaybackState? = null,
     val showPermissionSheet: Boolean = false,
     val showSearchKeySheet: Boolean = false,
@@ -95,6 +92,7 @@ data class MapUiState(
     val permissionHealth: PermissionHealth = PermissionHealth(),
     val joystickVisible: Boolean = false,
     val savedPlaces: List<SavedPlace> = emptyList(),
+    val savedRoutes: List<SavedRoute> = emptyList(),
     val historyEntries: List<HistoryEntry> = emptyList(),
     val snackbarMessage: String? = null,
 )
@@ -118,6 +116,7 @@ class MapViewModel @Inject constructor(
     private var clipboardJob: Job? = null
     private var lastCheckedClipboardText: String? = null
     private var cameraRequestCounter = 1L
+    private var stopIdCounter = 100L
     private var showedLongPressTip = false
 
     private val engineFlow = combine(
@@ -132,9 +131,10 @@ class MapViewModel @Inject constructor(
 
     private val libraryFlow = combine(
         placeRepository.observeSavedPlaces(),
+        placeRepository.observeSavedRoutes(),
         placeRepository.observeHistory(),
-    ) { saved, history ->
-        saved to history
+    ) { saved, routes, history ->
+        Triple(saved, routes, history)
     }
 
     val uiState: StateFlow<MapUiState> = combine(
@@ -142,7 +142,7 @@ class MapViewModel @Inject constructor(
         permissionHealth,
         engineFlow,
         libraryFlow,
-    ) { local, health, engine, (saved, history) ->
+    ) { local, health, engine, (saved, routes, history) ->
         local.copy(
             sessionState = engine.session,
             config = engine.config,
@@ -150,6 +150,7 @@ class MapViewModel @Inject constructor(
             recentSearches = engine.recentSearches,
             routePlayback = engine.routePlayback,
             savedPlaces = saved,
+            savedRoutes = routes,
             historyEntries = history,
             permissionHealth = health,
         )
@@ -230,9 +231,9 @@ class MapViewModel @Inject constructor(
 
     fun onConfirmCrosshairPick() {
         val target = localState.value.viewportCenter.toWgs84()
-        val routeSlot = localState.value.routeMapPickSlot
-        if (routeSlot != null) {
-            onConfirmRouteMapPick(target, routeSlot)
+        val stopIdx = localState.value.routeMapPickStopIndex
+        if (stopIdx != null) {
+            onConfirmRouteMapPick(target, stopIdx)
             return
         }
         localState.update {
@@ -250,12 +251,15 @@ class MapViewModel @Inject constructor(
     }
 
     fun onCancelCrosshairPick() {
-        val wasRoutePick = localState.value.routeMapPickSlot != null
+        val wasRoutePick = localState.value.routeMapPickStopIndex != null
+        val wasMultiDraw = localState.value.isMultiPointDrawMode
         localState.update {
             it.copy(
                 isCrosshairPickMode = false,
-                routeMapPickSlot = null,
-                showRouteSheet = if (wasRoutePick) true else it.showRouteSheet,
+                routeMapPickStopIndex = null,
+                isMultiPointDrawMode = false,
+                drawnRoutePoints = emptyList(),
+                showRouteSheet = if (wasRoutePick || wasMultiDraw) true else it.showRouteSheet,
             )
         }
     }
@@ -433,6 +437,10 @@ class MapViewModel @Inject constructor(
     fun onRouteToPreviewPlace() {
         val place = localState.value.previewPlace ?: return
         val cur = localState.value
+        val stops = listOf(
+            RouteStop(id = nextStopId(), point = cur.selectedPoint.toWgs84(), name = cur.selectedName),
+            RouteStop(id = nextStopId(), point = place.point.toWgs84(), name = place.name),
+        )
         localState.update {
             it.copy(
                 previewPlace = null,
@@ -440,11 +448,8 @@ class MapViewModel @Inject constructor(
                 searchResults = emptyList(),
                 isSearchPanelOpen = false,
                 searchEmptyHint = false,
-                routeStartPoint = cur.selectedPoint.toWgs84(),
-                routeStartName = cur.selectedName,
-                routeEndPoint = place.point.toWgs84(),
-                routeEndName = place.name,
-                activeRouteSearchSlot = null,
+                routeStops = stops,
+                activeRouteStopIndex = null,
                 routeSearchQuery = "",
                 routeSearchResults = emptyList(),
                 plannedRoute = null,
@@ -572,20 +577,28 @@ class MapViewModel @Inject constructor(
         localState.update { it.copy(showCoordinateDialog = show, showLayerPicker = false) }
     }
 
+    private fun nextStopId(): Long = ++stopIdCounter
+
+    private fun ensureInitialStops(cur: MapUiState): List<RouteStop> {
+        if (cur.routeStops.size >= 2) return cur.routeStops
+        return listOf(
+            RouteStop(id = nextStopId(), point = cur.selectedPoint.toWgs84(), name = cur.selectedName),
+            RouteStop(id = nextStopId(), point = null, name = ""),
+        )
+    }
+
     fun onShowRouteSheet(show: Boolean) {
         val cur = localState.value
         if (show) {
-            val startPt = cur.routeStartPoint ?: cur.selectedPoint.toWgs84()
-            val startNm = cur.routeStartName.ifBlank { cur.selectedName }
-            val defaultSlot = if (cur.routeEndPoint == null && cur.plannedRoute == null) RouteEndpointSlot.END else null
+            val stops = ensureInitialStops(cur)
+            val firstEmptyIdx = stops.indexOfFirst { it.point == null }.takeIf { it >= 0 }
             localState.update {
                 it.copy(
                     showRouteSheet = true,
                     showLayerPicker = false,
                     isSearchPanelOpen = false,
-                    routeStartPoint = startPt,
-                    routeStartName = startNm,
-                    activeRouteSearchSlot = defaultSlot,
+                    routeStops = stops,
+                    activeRouteStopIndex = if (cur.plannedRoute == null) firstEmptyIdx else null,
                     routeSearchQuery = "",
                     routeSearchResults = emptyList(),
                     isRouteSearching = false,
@@ -596,7 +609,7 @@ class MapViewModel @Inject constructor(
             localState.update {
                 it.copy(
                     showRouteSheet = false,
-                    activeRouteSearchSlot = null,
+                    activeRouteStopIndex = null,
                     routeSearchQuery = "",
                     routeSearchResults = emptyList(),
                     isRouteSearching = false,
@@ -605,16 +618,132 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    fun onSelectRouteSearchSlot(slot: RouteEndpointSlot?) {
+    fun onSelectRouteStopIndex(index: Int?) {
         routeSearchJob?.cancel()
         localState.update {
             it.copy(
-                activeRouteSearchSlot = slot,
+                activeRouteStopIndex = index,
                 routeSearchQuery = "",
                 routeSearchResults = emptyList(),
                 isRouteSearching = false,
             )
         }
+    }
+
+    fun onAddIntermediateStop() {
+        val cur = localState.value
+        val base = ensureInitialStops(cur).toMutableList()
+        if (base.size >= 15) {
+            localState.update { it.copy(snackbarMessage = "最多支持 15 个途经节点") }
+            return
+        }
+        val insertIdx = (base.size - 1).coerceAtLeast(1)
+        base.add(insertIdx, RouteStop(id = nextStopId(), point = null, name = ""))
+        localState.update {
+            it.copy(
+                routeStops = base,
+                activeRouteStopIndex = insertIdx,
+                routeSearchQuery = "",
+                routeSearchResults = emptyList(),
+                plannedRoute = null,
+            )
+        }
+    }
+
+    fun onRemoveRouteStop(index: Int) {
+        val cur = localState.value
+        if (cur.routeStops.size <= 2 || index !in cur.routeStops.indices) return
+        val updated = cur.routeStops.toMutableList().also { it.removeAt(index) }
+        localState.update {
+            it.copy(
+                routeStops = updated,
+                activeRouteStopIndex = null,
+                plannedRoute = null,
+            )
+        }
+        if (updated.count { it.point != null } >= 2 && updated.all { it.point != null }) {
+            onPlanRoute()
+        }
+    }
+
+    fun onReverseRouteStops() {
+        val cur = localState.value
+        val validCount = cur.routeStops.count { it.point != null }
+        if (validCount < 2) return
+        val reversed = cur.routeStops.reversed()
+        localState.update {
+            it.copy(
+                routeStops = reversed,
+                activeRouteStopIndex = null,
+                plannedRoute = null,
+            )
+        }
+        if (reversed.all { it.point != null }) {
+            onPlanRoute()
+        }
+    }
+
+    fun onStartMultiPointDrawMode() {
+        routeSearchJob?.cancel()
+        localState.update {
+            it.copy(
+                showRouteSheet = false,
+                activeRouteStopIndex = null,
+                isMultiPointDrawMode = true,
+                isCrosshairPickMode = false,
+                drawnRoutePoints = emptyList(),
+                isSearchPanelOpen = false,
+                showLayerPicker = false,
+            )
+        }
+    }
+
+    fun onAddDrawnRoutePoint() {
+        val pt = localState.value.viewportCenter.toWgs84()
+        localState.update { st ->
+            if (st.drawnRoutePoints.size >= 20) {
+                st.copy(snackbarMessage = "单次打点最多 20 个节点")
+            } else {
+                st.copy(drawnRoutePoints = st.drawnRoutePoints + pt)
+            }
+        }
+    }
+
+    fun onUndoDrawnRoutePoint() {
+        localState.update { st ->
+            if (st.drawnRoutePoints.isNotEmpty()) {
+                st.copy(drawnRoutePoints = st.drawnRoutePoints.dropLast(1))
+            } else {
+                st
+            }
+        }
+    }
+
+    fun onFinishMultiPointDraw() {
+        val pts = localState.value.drawnRoutePoints
+        if (pts.size < 2) {
+            localState.update { it.copy(snackbarMessage = "请至少添加 2 个点") }
+            return
+        }
+        val stops = pts.mapIndexed { idx, p ->
+            val label = when (idx) {
+                0 -> "打点起点"
+                pts.lastIndex -> "打点终点"
+                else -> "途经点 $idx"
+            }
+            RouteStop(id = nextStopId(), point = p, name = label)
+        }
+        localState.update {
+            it.copy(
+                isMultiPointDrawMode = false,
+                drawnRoutePoints = emptyList(),
+                routeStops = stops,
+                activeRouteStopIndex = null,
+                plannedRoute = null,
+                showRouteSheet = true,
+            )
+        }
+        onPlanRoute()
     }
 
     fun onRouteSearchQueryChanged(query: String) {
@@ -660,28 +789,28 @@ class MapViewModel @Inject constructor(
     }
 
     fun onPickRouteSearchPlace(place: GeocodedPlace) {
-        val slot = localState.value.activeRouteSearchSlot ?: RouteEndpointSlot.END
-        applyRouteEndpoint(slot, place.point.toWgs84(), place.name)
+        val idx = localState.value.activeRouteStopIndex ?: (localState.value.routeStops.lastIndex.coerceAtLeast(0))
+        applyRouteStop(idx, place.point.toWgs84(), place.name)
     }
 
     fun onPickRouteSavedPlace(place: SavedPlace) {
-        val slot = localState.value.activeRouteSearchSlot ?: RouteEndpointSlot.END
-        applyRouteEndpoint(slot, place.point.toWgs84(), place.name)
+        val idx = localState.value.activeRouteStopIndex ?: (localState.value.routeStops.lastIndex.coerceAtLeast(0))
+        applyRouteStop(idx, place.point.toWgs84(), place.name)
     }
 
     fun onUseCurrentAnchorForRouteSlot() {
         val cur = localState.value
-        val slot = cur.activeRouteSearchSlot ?: RouteEndpointSlot.START
-        applyRouteEndpoint(slot, cur.selectedPoint.toWgs84(), cur.selectedName)
+        val idx = cur.activeRouteStopIndex ?: 0
+        applyRouteStop(idx, cur.selectedPoint.toWgs84(), cur.selectedName)
     }
 
-    fun onStartRouteMapPick(slot: RouteEndpointSlot) {
+    fun onStartRouteMapPick(index: Int) {
         routeSearchJob?.cancel()
         localState.update {
             it.copy(
                 showRouteSheet = false,
-                activeRouteSearchSlot = null,
-                routeMapPickSlot = slot,
+                activeRouteStopIndex = null,
+                routeMapPickStopIndex = index,
                 isCrosshairPickMode = true,
                 isSearchPanelOpen = false,
                 showLayerPicker = false,
@@ -689,75 +818,52 @@ class MapViewModel @Inject constructor(
         }
     }
 
-    private fun onConfirmRouteMapPick(target: GeoPoint, slot: RouteEndpointSlot) {
+    private fun onConfirmRouteMapPick(target: GeoPoint, index: Int) {
         val fallbackLabel = "地图选点 (${target.formatTabular(4)})"
         localState.update {
             it.copy(
                 isCrosshairPickMode = false,
-                routeMapPickSlot = null,
+                routeMapPickStopIndex = null,
                 showRouteSheet = true,
             )
         }
-        applyRouteEndpoint(slot, target, fallbackLabel)
+        applyRouteStop(index, target, fallbackLabel)
         viewModelScope.launch {
             val cfg = uiState.value.config
             val auth = SearchAuthConfig(cfg.amapWebKey, cfg.tiandituToken)
             val resolved = geocodingService.reverseGeocode(target, auth).getOrNull() ?: return@launch
             if (resolved.name.isNotBlank()) {
                 localState.update { st ->
-                    when (slot) {
-                        RouteEndpointSlot.START -> if (st.routeStartPoint == target) st.copy(routeStartName = resolved.name) else st
-                        RouteEndpointSlot.END -> if (st.routeEndPoint == target) st.copy(routeEndName = resolved.name) else st
+                    if (index in st.routeStops.indices && st.routeStops[index].point == target) {
+                        val list = st.routeStops.toMutableList()
+                        list[index] = list[index].copy(name = resolved.name)
+                        st.copy(routeStops = list)
+                    } else {
+                        st
                     }
                 }
             }
         }
     }
 
-    fun onSwapRouteEndpoints() {
-        val cur = localState.value
-        val sPt = cur.routeStartPoint ?: cur.selectedPoint.toWgs84()
-        val sNm = cur.routeStartName.ifBlank { cur.selectedName }
-        val ePt = cur.routeEndPoint ?: return
-        val eNm = cur.routeEndName
-        localState.update {
-            it.copy(
-                routeStartPoint = ePt,
-                routeStartName = eNm,
-                routeEndPoint = sPt,
-                routeEndName = sNm,
+    private fun applyRouteStop(index: Int, point: GeoPoint, name: String) {
+        routeSearchJob?.cancel()
+        localState.update { st ->
+            val base = ensureInitialStops(st).toMutableList()
+            val safeIdx = index.coerceIn(0, base.lastIndex)
+            base[safeIdx] = base[safeIdx].copy(point = point, name = name)
+            val nextEmpty = base.indexOfFirst { it.point == null }.takeIf { it >= 0 }
+            st.copy(
+                routeStops = base,
+                activeRouteStopIndex = nextEmpty,
+                routeSearchQuery = "",
+                routeSearchResults = emptyList(),
+                isRouteSearching = false,
                 plannedRoute = null,
             )
         }
-        onPlanRoute()
-    }
-
-    private fun applyRouteEndpoint(slot: RouteEndpointSlot, point: GeoPoint, name: String) {
-        routeSearchJob?.cancel()
-        localState.update { st ->
-            when (slot) {
-                RouteEndpointSlot.START -> st.copy(
-                    routeStartPoint = point,
-                    routeStartName = name,
-                    activeRouteSearchSlot = if (st.routeEndPoint == null) RouteEndpointSlot.END else null,
-                    routeSearchQuery = "",
-                    routeSearchResults = emptyList(),
-                    isRouteSearching = false,
-                    plannedRoute = null,
-                )
-                RouteEndpointSlot.END -> st.copy(
-                    routeEndPoint = point,
-                    routeEndName = name,
-                    activeRouteSearchSlot = null,
-                    routeSearchQuery = "",
-                    routeSearchResults = emptyList(),
-                    isRouteSearching = false,
-                    plannedRoute = null,
-                )
-            }
-        }
         val updated = localState.value
-        if (updated.routeStartPoint != null && updated.routeEndPoint != null) {
+        if (updated.routeStops.size >= 2 && updated.routeStops.all { it.point != null }) {
             onPlanRoute()
         }
     }
@@ -765,7 +871,7 @@ class MapViewModel @Inject constructor(
     fun onSelectRouteProfile(profile: RouteProfile) {
         localState.update { it.copy(routeProfile = profile, plannedRoute = null) }
         val cur = localState.value
-        if (cur.routeStartPoint != null && cur.routeEndPoint != null) {
+        if (cur.routeStops.size >= 2 && cur.routeStops.all { it.point != null }) {
             onPlanRoute()
         }
     }
@@ -779,11 +885,9 @@ class MapViewModel @Inject constructor(
 
     fun onPlanRoute() {
         val state = uiState.value
-        val start = state.routeStartPoint ?: state.selectedPoint.toWgs84()
-        val startName = state.routeStartName.ifBlank { state.selectedName }
-        val end = state.routeEndPoint
-        if (end == null) {
-            localState.update { it.copy(snackbarMessage = "请先搜索或选定终点") }
+        val validStops = state.routeStops.filter { it.point != null }
+        if (validStops.size < 2) {
+            localState.update { it.copy(snackbarMessage = "请先选定起点和终点") }
             return
         }
         viewModelScope.launch {
@@ -792,16 +896,24 @@ class MapViewModel @Inject constructor(
                 amapWebKey = state.config.amapWebKey,
                 tiandituToken = state.config.tiandituToken,
             )
-            val routeName = "${startName.substringBefore(" (")} → ${state.routeEndName.substringBefore(" (")}"
-            val result = geocodingService.planRoute(
-                start = start,
-                end = end,
+            val firstNm = validStops.first().name.substringBefore(" (").ifBlank { "起点" }
+            val lastNm = validStops.last().name.substringBefore(" (").ifBlank { "终点" }
+            val routeName = if (validStops.size == 2) {
+                "$firstNm → $lastNm"
+            } else {
+                "$firstNm → 经${validStops.size - 2}点 → $lastNm"
+            }
+            val result = geocodingService.planMultiStopRoute(
+                stops = validStops.mapNotNull { it.point },
                 profile = state.routeProfile,
                 auth = auth,
                 routeName = routeName,
             )
             val planned = result.getOrNull()
             if (planned != null && planned.isPlayable) {
+                planned.waypointElevations.firstOrNull()?.takeIf { state.config.autoAltitudeEnabled }?.let { startEle ->
+                    preferences.setAltitude(startEle)
+                }
                 localState.update {
                     it.copy(
                         isPlanningRoute = false,
@@ -813,11 +925,60 @@ class MapViewModel @Inject constructor(
                 localState.update {
                     it.copy(
                         isPlanningRoute = false,
-                        snackbarMessage = "路线规划失败，请确认起终点不同",
+                        snackbarMessage = "路线规划失败，请确认各节点坐标不同",
                     )
                 }
             }
         }
+    }
+
+    fun onSaveCurrentRoute() {
+        val route = uiState.value.plannedRoute ?: uiState.value.routePlayback?.route ?: return
+        viewModelScope.launch {
+            placeRepository.saveRoute(route)
+            localState.update { it.copy(snackbarMessage = "已收藏路线「${route.name}」") }
+        }
+    }
+
+    fun onPickSavedRoute(saved: SavedRoute) {
+        val r = saved.route
+        if (!r.isPlayable) return
+        val startPt = r.waypoints.first().toWgs84()
+        val endPt = r.waypoints.last().toWgs84()
+        val stops = listOf(
+            RouteStop(id = nextStopId(), point = startPt, name = "${saved.name} 起点"),
+            RouteStop(id = nextStopId(), point = endPt, name = "${saved.name} 终点"),
+        )
+        localState.update {
+            it.copy(
+                plannedRoute = r,
+                routeStops = stops,
+                activeRouteStopIndex = null,
+                selectedPoint = startPt,
+                selectedName = saved.name,
+                showRouteSheet = true,
+            )
+        }
+        flyCameraTo(startPt, zoom = 14.5)
+    }
+
+    fun onStartSavedRoute(saved: SavedRoute) {
+        val r = saved.route
+        if (!r.isPlayable) return
+        localState.update { it.copy(plannedRoute = r) }
+        onStartRouteSimulation()
+    }
+
+    fun onToggleRoutePin(saved: SavedRoute) = viewModelScope.launch {
+        placeRepository.toggleRoutePin(saved)
+    }
+
+    fun onRenameRoute(id: Long, newName: String, groupName: String) = viewModelScope.launch {
+        placeRepository.renameRoute(id, newName, groupName)
+    }
+
+    fun onDeleteRoute(id: Long) = viewModelScope.launch {
+        placeRepository.deleteSavedRoute(id)
     }
 
     fun onStartRouteSimulation() {
@@ -882,14 +1043,15 @@ class MapViewModel @Inject constructor(
             return
         }
         val startPt = parsed.waypoints.first()
+        val stops = listOf(
+            RouteStop(id = nextStopId(), point = startPt, name = "${parsed.name} 起点"),
+            RouteStop(id = nextStopId(), point = parsed.waypoints.last(), name = "${parsed.name} 终点"),
+        )
         localState.update {
             it.copy(
                 plannedRoute = parsed,
-                routeStartPoint = startPt,
-                routeStartName = "${parsed.name} 起点",
-                routeEndPoint = parsed.waypoints.last(),
-                routeEndName = "${parsed.name} 终点",
-                activeRouteSearchSlot = null,
+                routeStops = stops,
+                activeRouteStopIndex = null,
                 selectedPoint = startPt,
                 selectedName = parsed.name,
                 snackbarMessage = "已导入 GPX「${parsed.name}」（${parsed.waypoints.size} 点 · ${formatDistanceText(parsed.totalDistanceMeters)}）",
@@ -898,8 +1060,8 @@ class MapViewModel @Inject constructor(
         flyCameraTo(startPt, zoom = 14.5)
     }
 
-    fun buildExportRouteGpx(): Pair<String, String>? {
-        val route = uiState.value.routePlayback?.route ?: uiState.value.plannedRoute ?: return null
+    fun buildExportRouteGpx(overrideRoute: SimulatedRoute? = null): Pair<String, String>? {
+        val route = overrideRoute ?: uiState.value.routePlayback?.route ?: uiState.value.plannedRoute ?: return null
         val safeFile = route.name.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(32).ifBlank { "levior_route" }
         return "$safeFile.gpx" to GpxCodec.encode(route)
     }
@@ -1059,6 +1221,11 @@ class MapViewModel @Inject constructor(
         }
         viewModelScope.launch {
             preferences.setLastAnchor(wgs, name)
+            if (uiState.value.config.autoAltitudeEnabled) {
+                geocodingService.fetchElevationMeters(wgs)?.let { ele ->
+                    preferences.setAltitude(ele)
+                }
+            }
         }
     }
 
@@ -1081,6 +1248,13 @@ class MapViewModel @Inject constructor(
         reverseJob?.cancel()
         reverseJob = viewModelScope.launch {
             val cfg = uiState.value.config
+            if (cfg.autoAltitudeEnabled) {
+                launch {
+                    geocodingService.fetchElevationMeters(wgs)?.let { ele ->
+                        preferences.setAltitude(ele)
+                    }
+                }
+            }
             val auth = SearchAuthConfig(
                 amapWebKey = cfg.amapWebKey,
                 tiandituToken = cfg.tiandituToken,

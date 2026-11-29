@@ -1,7 +1,7 @@
 package app.levior.core.model
 
 import kotlinx.serialization.Serializable
-import kotlin.math.PI
+import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -18,6 +18,7 @@ enum class RouteProfile(val label: String, val osrmProfile: String, val defaultM
     WALK("步行", "foot", MotionMode.WALK),
     CYCLE("骑行", "bike", MotionMode.CYCLE),
     DRIVE("驾车", "driving", MotionMode.DRIVE),
+    DIRECT("自由折线", "direct", MotionMode.WALK),
 }
 
 @Serializable
@@ -26,9 +27,26 @@ data class SimulatedRoute(
     val waypoints: List<GeoPoint>,
     val totalDistanceMeters: Double,
     val source: String = "路线规划",
+    val waypointElevations: List<Double> = emptyList(),
 ) {
     val isPlayable: Boolean get() = waypoints.size >= 2 && totalDistanceMeters > 0.5
 }
+
+data class SavedRoute(
+    val id: Long = 0L,
+    val name: String,
+    val route: SimulatedRoute,
+    val groupName: String = "",
+    val pinned: Boolean = false,
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+)
+
+data class RouteStop(
+    val id: Long,
+    val point: GeoPoint? = null,
+    val name: String = "",
+)
 
 data class RoutePlaybackState(
     val route: SimulatedRoute,
@@ -46,7 +64,47 @@ data class RoutePlaybackState(
 data class RouteSample(
     val point: GeoPoint,
     val bearingDegrees: Float,
+    val elevationMeters: Double? = null,
 )
+
+object RoutePointCompactCodec {
+    fun encode(points: List<GeoPoint>, elevations: List<Double> = emptyList()): String {
+        return points.mapIndexed { idx, raw ->
+            val wgs = raw.toWgs84()
+            val lat = String.format(Locale.US, "%.6f", wgs.latitude)
+            val lon = String.format(Locale.US, "%.6f", wgs.longitude)
+            val ele = elevations.getOrNull(idx)?.takeIf { it.isFinite() }
+            if (ele != null) {
+                "$lat,$lon,${String.format(Locale.US, "%.1f", ele)}"
+            } else {
+                "$lat,$lon"
+            }
+        }.joinToString(";")
+    }
+
+    fun decode(encoded: String): Pair<List<GeoPoint>, List<Double>> {
+        if (encoded.isBlank()) return emptyList<GeoPoint>() to emptyList()
+        val pts = ArrayList<GeoPoint>()
+        val eles = ArrayList<Double>()
+        var allHaveEle = true
+        for (token in encoded.split(";")) {
+            val parts = token.trim().split(",")
+            if (parts.size < 2) continue
+            val lat = parts[0].toDoubleOrNull() ?: continue
+            val lon = parts[1].toDoubleOrNull() ?: continue
+            val p = GeoPoint(lat, lon, CoordinateSystem.WGS84)
+            if (!p.isValid) continue
+            pts.add(p)
+            val ele = parts.getOrNull(2)?.toDoubleOrNull()
+            if (ele != null && ele.isFinite()) {
+                eles.add(ele)
+            } else {
+                allHaveEle = false
+            }
+        }
+        return pts to (if (allHaveEle && eles.size == pts.size) eles else emptyList())
+    }
+}
 
 object RouteInterpolator {
 
@@ -72,13 +130,15 @@ object RouteInterpolator {
     }
 
     /**
-     * Samples the interpolated WGS-84 position and travel bearing at [distanceMeters] along [route].
+     * Samples the interpolated WGS-84 position, travel bearing, and optional elevation at [distanceMeters].
      */
     fun sampleAt(route: SimulatedRoute, distanceMeters: Double, reversing: Boolean = false): RouteSample {
         val pts = route.waypoints
+        val eles = route.waypointElevations
+        val hasEles = eles.size == pts.size && pts.isNotEmpty()
         require(pts.isNotEmpty()) { "Route must contain at least one waypoint" }
         if (pts.size == 1 || route.totalDistanceMeters <= 0.0) {
-            return RouteSample(pts.first().toWgs84(), 0f)
+            return RouteSample(pts.first().toWgs84(), 0f, if (hasEles) eles.first() else null)
         }
 
         val clamped = distanceMeters.coerceIn(0.0, route.totalDistanceMeters)
@@ -92,11 +152,13 @@ object RouteInterpolator {
                 val t = ((clamped - acc) / seg).coerceIn(0.0, 1.0)
                 val lat = a.latitude + (b.latitude - a.latitude) * t
                 val lon = a.longitude + (b.longitude - a.longitude) * t
+                val ele = if (hasEles) eles[i] + (eles[i + 1] - eles[i]) * t else null
                 val forwardBearing = bearingDegrees(a, b)
                 val heading = if (reversing) (forwardBearing + 180f) % 360f else forwardBearing
                 return RouteSample(
                     point = GeoPoint(lat, lon, CoordinateSystem.WGS84),
                     bearingDegrees = heading,
+                    elevationMeters = ele,
                 )
             }
             acc += seg
@@ -104,7 +166,11 @@ object RouteInterpolator {
         val last = pts.last().toWgs84()
         val prev = pts[pts.lastIndex - 1].toWgs84()
         val forward = bearingDegrees(prev, last)
-        return RouteSample(last, if (reversing) (forward + 180f) % 360f else forward)
+        return RouteSample(
+            point = last,
+            bearingDegrees = if (reversing) (forward + 180f) % 360f else forward,
+            elevationMeters = if (hasEles) eles.last() else null,
+        )
     }
 
     /**

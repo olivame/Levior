@@ -64,17 +64,19 @@ class TestProviderInjector @Inject constructor(
         config: MockConfig,
         bearingDegrees: Float,
         speedMps: Float,
+        overrideAltitudeMeters: Double? = null,
     ): Result<Unit> = runCatching {
         val lm = locationManager ?: error("LocationManager unavailable")
         val wgs = point.toWgs84()
         val nowMillis = System.currentTimeMillis()
         val elapsedNanos = SystemClock.elapsedRealtimeNanos()
+        val effectiveAltitude = overrideAltitudeMeters?.takeIf { it.isFinite() } ?: config.altitudeMeters
 
         for (provider in registeredProviders) {
             val loc = Location(provider).apply {
                 latitude = wgs.latitude
                 longitude = wgs.longitude
-                altitude = config.altitudeMeters
+                altitude = effectiveAltitude
                 accuracy = config.accuracyMeters.coerceAtLeast(1.0f)
                 bearing = ((bearingDegrees % 360f) + 360f) % 360f
                 speed = speedMps.coerceAtLeast(0f)

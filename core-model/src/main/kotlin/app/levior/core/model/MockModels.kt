@@ -33,6 +33,7 @@ enum class MapStylePreset(
 @Serializable
 data class MockConfig(
     val altitudeMeters: Double = 45.0,
+    val autoAltitudeEnabled: Boolean = true,
     val accuracyMeters: Float = 5.0f,
     val updateIntervalMs: Long = 500L,
     val driftEnabled: Boolean = true,
@@ -158,4 +159,15 @@ data class GeocodedPlace(
     val district: String = "",
     val distanceMeters: Double? = null,
     val source: String = "",
+)
+
+data class AppReleaseInfo(
+    val latestTag: String,
+    val latestVersion: String,
+    val hasUpdate: Boolean,
+    val downloadUrl: String,
+    val assetName: String,
+    val assetSizeBytes: Long,
+    val releasePageUrl: String,
+    val notes: String,
 )

@@ -21,3 +21,4 @@ Thumbs.db
 *.log
 *.hprof
 *.tmp
+/gradle/gradle-daemon-jvm.properties

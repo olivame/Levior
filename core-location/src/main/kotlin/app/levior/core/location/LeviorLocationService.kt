@@ -138,6 +138,7 @@ class LeviorLocationService : LifecycleService() {
                     var anchor = state.anchorPoint
                     var bearing = state.bearingDegrees
                     var speed = 0f
+                    var routeElevation: Double? = null
 
                     val emitted = when {
                         vector.isActive -> {
@@ -163,6 +164,9 @@ class LeviorLocationService : LifecycleService() {
                             controller.updateRoutePlayback(advanced)
                             anchor = sample.point
                             bearing = sample.bearingDegrees
+                            if (cfg.autoAltitudeEnabled) {
+                                routeElevation = sample.elevationMeters
+                            }
                             speed = if (advanced.isFinished) 0f else effectiveSpeed.toFloat()
                             if (cfg.driftEnabled && !advanced.isFinished) {
                                 driftGenerator.applyMicroDrift(anchor, (cfg.driftRadiusMeters * 0.45).coerceAtMost(1.8))
@@ -181,6 +185,7 @@ class LeviorLocationService : LifecycleService() {
                         config = cfg,
                         bearingDegrees = bearing,
                         speedMps = speed,
+                        overrideAltitudeMeters = routeElevation,
                     )
                     if (pushResult.isFailure) {
                         val err = pushResult.exceptionOrNull()

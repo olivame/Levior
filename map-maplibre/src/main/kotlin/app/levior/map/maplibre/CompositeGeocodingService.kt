@@ -7,6 +7,7 @@ import android.os.Build
 import app.levior.core.map.GeocodingService
 import app.levior.core.map.KeyValidationResult
 import app.levior.core.map.SearchAuthConfig
+import app.levior.core.model.AppReleaseInfo
 import app.levior.core.model.CoordinateConverter
 import app.levior.core.model.CoordinateParser
 import app.levior.core.model.CoordinateSystem
@@ -30,9 +31,13 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -55,13 +60,15 @@ class CompositeGeocodingService @Inject constructor(
 ) : GeocodingService {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
     private val shareLinkResolver = ShareLinkResolver()
-    private val routePlanner = RoutePlanner(client)
+    private val elevationAndUpdateClient = ElevationAndUpdateClient(client)
+    private val routePlanner = RoutePlanner(client, elevationAndUpdateClient)
 
     override fun looksLikeShareText(rawText: String): Boolean =
         shareLinkResolver.looksLikeShareText(rawText)
@@ -71,14 +78,24 @@ class CompositeGeocodingService @Inject constructor(
             shareLinkResolver.resolve(rawText, biasCenter)
         }
 
-    override suspend fun planRoute(
-        start: GeoPoint,
-        end: GeoPoint,
+    override suspend fun planMultiStopRoute(
+        stops: List<GeoPoint>,
         profile: RouteProfile,
         auth: SearchAuthConfig,
         routeName: String,
     ): Result<SimulatedRoute> = withContext(Dispatchers.IO) {
-        runCatching { routePlanner.plan(start, end, profile, auth, routeName) }
+        runCatching { routePlanner.plan(stops, profile, auth, routeName) }
+    }
+
+    override suspend fun fetchElevationMeters(point: GeoPoint): Double? = withContext(Dispatchers.IO) {
+        runCatching { elevationAndUpdateClient.fetchElevationMeters(point) }.getOrNull()
+    }
+
+    override suspend fun checkLatestRelease(
+        currentVersion: String,
+        preferredAbi: String,
+    ): Result<AppReleaseInfo> = withContext(Dispatchers.IO) {
+        runCatching { elevationAndUpdateClient.checkLatestRelease(currentVersion, preferredAbi) }
     }
 
     override suspend fun suggest(
@@ -239,37 +256,44 @@ class CompositeGeocodingService @Inject constructor(
         query: String,
         biasCenter: GeoPoint?,
     ): Result<List<GeocodedPlace>> = coroutineScope {
+        val offline = ChinaOfflineGazetteer.match(query, biasCenter)
         val sysDeferred = async { searchSystemGeocoder(query, biasCenter) }
         val photonDeferred = async {
-            withTimeoutOrNull(4_500) { runCatching { searchPhoton(query, biasCenter) }.getOrDefault(emptyList()) }
+            withTimeoutOrNull(2_000) { runCatching { searchPhoton(query, biasCenter) }.getOrDefault(emptyList()) }
                 .orEmpty()
         }
-        val overseasDeferred = async {
-            withTimeoutOrNull(3_200) {
-                coroutineScope {
-                    val nom = async { runCatching { searchNominatim(query, biasCenter, bounded = biasCenter != null) }.getOrDefault(emptyList()) }
-                    val arc = async { runCatching { searchArcGis(query, biasCenter) }.getOrDefault(emptyList()) }
-                    nom.await() + arc.await()
-                }
-            }.orEmpty()
-        }
 
-        // Fast path: if domestic Android system Geocoder returns rich local results quickly, return immediately!
+        // Fast path: if domestic Android system Geocoder returns rich local results quickly,
+        // cancel in-flight OkHttp calls immediately (now truly cancellable via call.cancel()) and return!
         val sysResults = sysDeferred.await()
         if (sysResults.size >= 3) {
             photonDeferred.cancel()
-            overseasDeferred.cancel()
-            val merged = deduplicateAndRank(sysResults + ChinaOfflineGazetteer.match(query, biasCenter), biasCenter)
+            val merged = deduplicateAndRank(sysResults + offline, query, biasCenter)
             return@coroutineScope Result.success(merged.take(12))
         }
 
+        val photonResults = photonDeferred.await()
+        val quickMerged = deduplicateAndRank(sysResults + photonResults + offline, query, biasCenter)
+        // If System + Photon + Offline already yield >= 4 hits, skip slow overseas endpoints completely!
+        if (quickMerged.size >= 4) {
+            return@coroutineScope Result.success(quickMerged.take(12))
+        }
+
+        val overseasResults = withTimeoutOrNull(1_800) {
+            coroutineScope {
+                val nom = async { runCatching { searchNominatim(query, biasCenter, bounded = biasCenter != null) }.getOrDefault(emptyList()) }
+                val arc = async { runCatching { searchArcGis(query, biasCenter) }.getOrDefault(emptyList()) }
+                nom.await() + arc.await()
+            }
+        }.orEmpty()
+
         val merged = mutableListOf<GeocodedPlace>()
         merged += sysResults
-        merged += photonDeferred.await()
-        merged += overseasDeferred.await()
-        merged += ChinaOfflineGazetteer.match(query, biasCenter)
+        merged += photonResults
+        merged += overseasResults
+        merged += offline
 
-        val deduped = deduplicateAndRank(merged, biasCenter)
+        val deduped = deduplicateAndRank(merged, query, biasCenter)
         Result.success(deduped.take(12))
     }
 
@@ -393,7 +417,7 @@ class CompositeGeocodingService @Inject constructor(
         minLon: Double,
         maxLat: Double,
         maxLon: Double,
-    ): List<Address> = withTimeoutOrNull(2_800) {
+    ): List<Address> = withTimeoutOrNull(1_600) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             suspendCancellableCoroutine { cont ->
                 runCatching {
@@ -429,7 +453,7 @@ class CompositeGeocodingService @Inject constructor(
     private suspend fun querySystemGeocoderGlobal(
         geocoder: Geocoder,
         query: String,
-    ): List<Address> = withTimeoutOrNull(2_800) {
+    ): List<Address> = withTimeoutOrNull(1_600) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             suspendCancellableCoroutine { cont ->
                 runCatching {
@@ -458,7 +482,7 @@ class CompositeGeocodingService @Inject constructor(
 
     // --- China-Direct Online Free Fallbacks (Verified 200 OK without VPN) ---
 
-    private fun searchPhoton(query: String, biasCenter: GeoPoint?): List<GeocodedPlace> {
+    private suspend fun searchPhoton(query: String, biasCenter: GeoPoint?): List<GeocodedPlace> {
         val builder = "https://photon.komoot.io/api/".toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("limit", "10")
@@ -510,7 +534,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun reverseBigDataCloud(wgs: GeoPoint): GeocodedPlace? {
+    private suspend fun reverseBigDataCloud(wgs: GeoPoint): GeocodedPlace? {
         val url = "https://api.bigdatacloud.net/data/reverse-geocode-client".toHttpUrl().newBuilder()
             .addQueryParameter("latitude", "%.6f".format(wgs.latitude))
             .addQueryParameter("longitude", "%.6f".format(wgs.longitude))
@@ -536,7 +560,7 @@ class CompositeGeocodingService @Inject constructor(
 
     // --- AMap Web Service REST API (GCJ-02 -> WGS-84, 100% China Direct) ---
 
-    private fun searchAmapInputTips(
+    private suspend fun searchAmapInputTips(
         query: String,
         biasCenter: GeoPoint?,
         apiKey: String,
@@ -571,7 +595,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun searchAmapText(
+    private suspend fun searchAmapText(
         query: String,
         biasCenter: GeoPoint?,
         apiKey: String,
@@ -612,7 +636,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun reverseAmap(wgs: GeoPoint, apiKey: String): GeocodedPlace? {
+    private suspend fun reverseAmap(wgs: GeoPoint, apiKey: String): GeocodedPlace? {
         val gcj = wgs.toGcj02()
         val url = "https://restapi.amap.com/v3/geocode/regeo".toHttpUrl().newBuilder()
             .addQueryParameter("key", apiKey)
@@ -652,7 +676,7 @@ class CompositeGeocodingService @Inject constructor(
 
     // --- Tianditu Official REST API (WGS-84, 100% China Direct) ---
 
-    private fun searchTianditu(
+    private suspend fun searchTianditu(
         query: String,
         biasCenter: GeoPoint?,
         token: String,
@@ -689,7 +713,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun reverseTianditu(wgs: GeoPoint, token: String): GeocodedPlace? {
+    private suspend fun reverseTianditu(wgs: GeoPoint, token: String): GeocodedPlace? {
         val postStr = """{"lon":${wgs.longitude},"lat":${wgs.latitude},"ver":1}"""
         val url = "https://api.tianditu.gov.cn/geocoder".toHttpUrl().newBuilder()
             .addQueryParameter("type", "geocode")
@@ -713,7 +737,7 @@ class CompositeGeocodingService @Inject constructor(
 
     // --- International Boost Engines (Fast-Capped Parallel) ---
 
-    private fun searchNominatim(
+    private suspend fun searchNominatim(
         query: String,
         biasCenter: GeoPoint?,
         bounded: Boolean,
@@ -777,7 +801,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun searchArcGis(query: String, biasCenter: GeoPoint?): List<GeocodedPlace> {
+    private suspend fun searchArcGis(query: String, biasCenter: GeoPoint?): List<GeocodedPlace> {
         val c = biasCenter?.toWgs84()
         val directUrl = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates".toHttpUrl().newBuilder()
             .addQueryParameter("SingleLine", query)
@@ -825,7 +849,7 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun reverseNominatim(wgs: GeoPoint): GeocodedPlace? {
+    private suspend fun reverseNominatim(wgs: GeoPoint): GeocodedPlace? {
         val url = "https://nominatim.openstreetmap.org/reverse".toHttpUrl().newBuilder()
             .addQueryParameter("lat", wgs.latitude.toString())
             .addQueryParameter("lon", wgs.longitude.toString())
@@ -859,13 +883,23 @@ class CompositeGeocodingService @Inject constructor(
 
     private fun deduplicateAndRank(
         items: List<GeocodedPlace>,
+        query: String,
         biasCenter: GeoPoint?,
     ): List<GeocodedPlace> {
-        val sorted = if (biasCenter != null) {
-            items.sortedBy { it.distanceMeters ?: Double.MAX_VALUE }
-        } else {
-            items
+        val qLower = query.trim().lowercase()
+        fun matchRank(name: String): Int {
+            val n = name.lowercase()
+            return when {
+                n == qLower -> 0
+                n.startsWith(qLower) -> 1
+                qLower in n -> 2
+                else -> 3
+            }
         }
+        val sorted = items.sortedWith(
+            compareBy<GeocodedPlace> { matchRank(it.name) }
+                .thenBy { if (biasCenter != null) (it.distanceMeters ?: Double.MAX_VALUE) else 0.0 }
+        )
         val result = mutableListOf<GeocodedPlace>()
         for (candidate in sorted) {
             val isDup = result.any { existing ->
@@ -930,21 +964,38 @@ class CompositeGeocodingService @Inject constructor(
         }
     }
 
-    private fun executeJsonObject(url: String): JsonObject {
+    private suspend fun executeJsonObject(url: String): JsonObject {
         val body = executeString(url)
         return json.parseToJsonElement(body).jsonObject
     }
 
-    private fun executeString(url: String): String {
+    private suspend fun executeString(url: String): String = suspendCancellableCoroutine { cont ->
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "Levior-Android/1.0 (https://github.com/levior-geo/levior)")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) error("HTTP ${response.code}")
-            return response.body.string()
-        }
+        val call = client.newCall(request)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWith(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (cont.isActive) cont.resumeWith(Result.failure(IOException("HTTP ${resp.code}")))
+                        return
+                    }
+                    val body = runCatching { resp.body.string() }.getOrElse { err ->
+                        if (cont.isActive) cont.resumeWith(Result.failure(err))
+                        return
+                    }
+                    if (cont.isActive) cont.resume(body)
+                }
+            }
+        })
     }
 
     private fun JsonElement.stringVal(): String? {

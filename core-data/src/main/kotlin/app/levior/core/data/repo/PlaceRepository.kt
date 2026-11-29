@@ -4,10 +4,15 @@ import app.levior.core.data.db.HistoryDao
 import app.levior.core.data.db.HistoryLocationEntity
 import app.levior.core.data.db.SavedPlaceDao
 import app.levior.core.data.db.SavedPlaceEntity
+import app.levior.core.data.db.SavedRouteDao
+import app.levior.core.data.db.SavedRouteEntity
 import app.levior.core.model.CoordinateConverter
 import app.levior.core.model.GeoPoint
 import app.levior.core.model.HistoryEntry
+import app.levior.core.model.RoutePointCompactCodec
 import app.levior.core.model.SavedPlace
+import app.levior.core.model.SavedRoute
+import app.levior.core.model.SimulatedRoute
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -17,10 +22,16 @@ import javax.inject.Singleton
 @Singleton
 class PlaceRepository @Inject constructor(
     private val savedPlaceDao: SavedPlaceDao,
+    private val savedRouteDao: SavedRouteDao,
     private val historyDao: HistoryDao,
 ) {
     fun observeSavedPlaces(): Flow<List<SavedPlace>> =
         savedPlaceDao.observeAll().map { list -> list.map { it.toDomain() } }
+
+    fun observeSavedRoutes(): Flow<List<SavedRoute>> =
+        savedRouteDao.observeAll().map { list ->
+            list.map { it.toDomain() }.filter { it.route.isPlayable }
+        }
 
     fun observeHistory(limit: Int = 100): Flow<List<HistoryEntry>> =
         historyDao.observeRecent(limit).map { list -> list.map { it.toDomain() } }
@@ -65,10 +76,6 @@ class PlaceRepository @Inject constructor(
         savedPlaceDao.deleteById(id)
     }
 
-    /**
-     * Imports places while skipping entries whose name & coordinates (<5m) already exist.
-     * Returns the count of newly inserted favorites.
-     */
     suspend fun importSavedPlaces(places: List<SavedPlace>): Int {
         if (places.isEmpty()) return 0
         val existing = observeSavedPlaces().first()
@@ -91,6 +98,43 @@ class PlaceRepository @Inject constructor(
             }
         }
         return inserted
+    }
+
+    suspend fun saveRoute(
+        route: SimulatedRoute,
+        groupName: String = "",
+        pinned: Boolean = false,
+    ): Long {
+        val now = System.currentTimeMillis()
+        return savedRouteDao.upsert(
+            SavedRouteEntity(
+                name = route.name.trim().ifBlank { "未命名路线" },
+                encodedPoints = RoutePointCompactCodec.encode(route.waypoints, route.waypointElevations),
+                totalDistanceMeters = route.totalDistanceMeters,
+                source = route.source,
+                groupName = groupName.trim(),
+                pinned = pinned,
+                createdAtEpochMs = now,
+                updatedAtEpochMs = now,
+            )
+        )
+    }
+
+    suspend fun toggleRoutePin(savedRoute: SavedRoute) {
+        savedRouteDao.setPinned(savedRoute.id, !savedRoute.pinned, System.currentTimeMillis())
+    }
+
+    suspend fun renameRoute(id: Long, newName: String, groupName: String) {
+        savedRouteDao.updateMetadata(
+            id = id,
+            name = newName.trim().ifBlank { "未命名路线" },
+            groupName = groupName.trim(),
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    suspend fun deleteSavedRoute(id: Long) {
+        savedRouteDao.deleteById(id)
     }
 
     suspend fun recordHistory(name: String, address: String, point: GeoPoint, retentionDays: Int = 30) {

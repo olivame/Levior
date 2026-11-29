@@ -93,4 +93,12 @@ class ShareLinkResolverTest {
     fun `returns null for unrelated URLs`() {
         assertNull(resolver.extractLocal("https://linux.do/t/topic/12345", rawUrl = "https://linux.do/t/topic/12345"))
     }
+
+    @Test
+    fun `compares semantic release versions accurately`() {
+        assertTrue(ElevationAndUpdateClient.compareSemver("1.2.0", "1.1.0") > 0)
+        assertTrue(ElevationAndUpdateClient.compareSemver("v1.1.1", "1.1.0") > 0)
+        assertEquals(0, ElevationAndUpdateClient.compareSemver("v1.2.0", "1.2.0"))
+        assertTrue(ElevationAndUpdateClient.compareSemver("1.0.1", "1.2.0") < 0)
+    }
 }

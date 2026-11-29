@@ -26,6 +26,7 @@ class LeviorPreferencesRepository @Inject constructor(
     val configFlow: Flow<MockConfig> = dataStore.data.map { prefs ->
         MockConfig(
             altitudeMeters = prefs[KEY_ALTITUDE] ?: 45.0,
+            autoAltitudeEnabled = prefs[KEY_AUTO_ALTITUDE] ?: true,
             accuracyMeters = prefs[KEY_ACCURACY] ?: 5.0f,
             updateIntervalMs = prefs[KEY_INTERVAL_MS] ?: 500L,
             driftEnabled = prefs[KEY_DRIFT_ENABLED] ?: true,
@@ -140,6 +141,10 @@ class LeviorPreferencesRepository @Inject constructor(
         dataStore.edit { it[KEY_ALTITUDE] = meters.coerceIn(-500.0, 12000.0) }
     }
 
+    suspend fun setAutoAltitudeEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_AUTO_ALTITUDE] = enabled }
+    }
+
     suspend fun setAccuracy(meters: Float) {
         dataStore.edit { it[KEY_ACCURACY] = meters.coerceIn(1.0f, 100.0f) }
     }
@@ -162,6 +167,7 @@ class LeviorPreferencesRepository @Inject constructor(
 
     companion object {
         private val KEY_ALTITUDE = doublePreferencesKey("altitude_meters")
+        private val KEY_AUTO_ALTITUDE = booleanPreferencesKey("auto_altitude_enabled")
         private val KEY_ACCURACY = floatPreferencesKey("accuracy_meters")
         private val KEY_INTERVAL_MS = longPreferencesKey("update_interval_ms")
         private val KEY_DRIFT_ENABLED = booleanPreferencesKey("drift_enabled")
