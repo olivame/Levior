@@ -159,6 +159,32 @@ fun SettingsScreen(
                             actionLabel = "前往开启",
                             onAction = { runCatching { context.startActivity(viewModel.overlaySettingsIntent()) } },
                         )
+                        HorizontalDivider(color = leviorColors.hairline, modifier = Modifier.padding(vertical = 10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("防闪现真实位置（推荐）", style = MaterialTheme.typography.titleSmall)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "在系统位置服务中关闭 WLAN/蓝牙扫描与精确度增强，开启模拟后划掉微信后台重开",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = leviorColors.secondaryText,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "位置设置",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = leviorColors.accent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(leviorColors.accentSoft)
+                                    .clickable { runCatching { context.startActivity(viewModel.locationSettingsIntent()) } }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -155,6 +155,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun developerOptionsIntent(): Intent = permissionChecker.createDeveloperOptionsIntent()
+    fun locationSettingsIntent(): Intent = permissionChecker.createLocationSettingsIntent()
     fun overlaySettingsIntent(): Intent = permissionChecker.createOverlaySettingsIntent()
     fun appDetailsIntent(): Intent = permissionChecker.createAppDetailsIntent()
 }

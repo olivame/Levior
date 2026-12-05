@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
@@ -40,6 +41,7 @@ class LeviorLocationService : LifecycleService() {
 
     private val driftGenerator = DriftGenerator()
     private var injectionJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var notificationUpdateTick = 0
 
     override fun onCreate() {
@@ -56,6 +58,11 @@ class LeviorLocationService : LifecycleService() {
             }
             ACTION_TOGGLE_PAUSE -> {
                 controller.togglePause()
+                refreshNotification()
+                return START_STICKY
+            }
+            ACTION_TELEPORT -> {
+                pushImmediateBurst()
                 refreshNotification()
                 return START_STICKY
             }
@@ -123,8 +130,45 @@ class LeviorLocationService : LifecycleService() {
             )
         )
 
+        acquireWakeLock()
+
+        // Synchronous immediate push BEFORE returning so mLastLocation & passive/GMS caches
+        // are overwritten instantaneously before the user switches to WeChat or another app.
+        val initialCfg = controller.config.value
+        val firstPush = injector.pushLocation(
+            point = startPoint,
+            config = initialCfg,
+            bearingDegrees = 0f,
+            speedMps = 0f,
+        )
+        if (firstPush.isFailure) {
+            val err = firstPush.exceptionOrNull()
+            val reason = if (err is SecurityException) {
+                MockErrorReason.MOCK_APP_NOT_SELECTED
+            } else {
+                MockErrorReason.PROVIDER_INJECTION_FAILED
+            }
+            controller.publishState(MockSessionState.Error(reason, err?.message))
+            stopAndCleanup()
+            return
+        }
+
         injectionJob?.cancel()
         injectionJob = lifecycleScope.launch(Dispatchers.Default) {
+            // Fast 3-pulse warm-up burst (< 320 ms) to flush AOSP + GMS + passive location caches
+            for (warmDelay in longArrayOf(60L, 100L, 150L)) {
+                delay(warmDelay)
+                val s = controller.sessionState.value as? MockSessionState.Running ?: return@launch
+                if (!s.isPaused) {
+                    injector.pushLocation(
+                        point = s.currentPoint,
+                        config = controller.config.value,
+                        bearingDegrees = s.bearingDegrees,
+                        speedMps = s.speedMps,
+                    )
+                }
+            }
+
             while (isActive) {
                 val state = controller.sessionState.value
                 if (state !is MockSessionState.Running) break
@@ -300,9 +344,52 @@ class LeviorLocationService : LifecycleService() {
         nm.createNotificationChannel(channel)
     }
 
+    private fun pushImmediateBurst() {
+        val state = controller.sessionState.value as? MockSessionState.Running ?: return
+        if (state.isPaused) return
+        val cfg = controller.config.value
+        injector.pushLocation(
+            point = state.currentPoint,
+            config = cfg,
+            bearingDegrees = state.bearingDegrees,
+            speedMps = state.speedMps,
+        )
+        lifecycleScope.launch(Dispatchers.Default) {
+            delay(80L)
+            val latest = controller.sessionState.value as? MockSessionState.Running ?: return@launch
+            if (!latest.isPaused) {
+                injector.pushLocation(
+                    point = latest.currentPoint,
+                    config = controller.config.value,
+                    bearingDegrees = latest.bearingDegrees,
+                    speedMps = latest.speedMps,
+                )
+            }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Levior:MockLocationService")
+            wl.setReferenceCounted(false)
+            wl.acquire(6 * 60 * 60 * 1000L) // 6h safety ceiling; always released on stop/destroy
+            wakeLock = wl
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        wakeLock = null
+    }
+
     private fun stopAndCleanup() {
         injectionJob?.cancel()
         injectionJob = null
+        releaseWakeLock()
         injector.teardown()
         if (controller.sessionState.value is MockSessionState.Running) {
             controller.publishState(MockSessionState.Idle)
@@ -313,6 +400,7 @@ class LeviorLocationService : LifecycleService() {
 
     override fun onDestroy() {
         injectionJob?.cancel()
+        releaseWakeLock()
         injector.teardown()
         super.onDestroy()
     }
@@ -321,6 +409,7 @@ class LeviorLocationService : LifecycleService() {
         const val ACTION_START = "app.levior.geo.action.START_MOCK"
         const val ACTION_STOP = "app.levior.geo.action.STOP_MOCK"
         const val ACTION_TOGGLE_PAUSE = "app.levior.geo.action.TOGGLE_PAUSE"
+        const val ACTION_TELEPORT = "app.levior.geo.action.TELEPORT_MOCK"
         private const val CHANNEL_ID = "levior_location_channel"
         private const val NOTIFICATION_ID = 7001
     }

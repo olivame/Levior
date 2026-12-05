@@ -171,8 +171,10 @@ class LocationEngineController @Inject constructor(
         val wgs = point.toWgs84()
         pendingStartPoint = wgs
         pendingStartName = label
+        var wasRunning = false
         _sessionState.update { state ->
             if (state is MockSessionState.Running) {
+                wasRunning = true
                 state.copy(
                     anchorPoint = wgs,
                     currentPoint = wgs,
@@ -181,6 +183,14 @@ class LocationEngineController @Inject constructor(
                 )
             } else {
                 state
+            }
+        }
+        if (wasRunning) {
+            runCatching {
+                val intent = Intent(context, LeviorLocationService::class.java).apply {
+                    action = LeviorLocationService.ACTION_TELEPORT
+                }
+                context.startService(intent)
             }
         }
     }

@@ -70,6 +70,12 @@ class PermissionPreflightChecker @Inject constructor(
         }
     }
 
+    fun createLocationSettingsIntent(): Intent {
+        return Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
     fun createOverlaySettingsIntent(): Intent {
         return Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
